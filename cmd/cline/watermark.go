@@ -242,17 +242,12 @@ type fenceKey struct{}
 // document the evictor had just removed. Without a hold in ctx it writes
 // plainly.
 func markFenced(ctx context.Context, cold *mongo.Client, write func(context.Context) error) error {
-	l, ok := ctx.Value(fenceKey{}).(*lease.Lease)
-	if !ok || l == nil {
+	f, ok := ctx.Value(fenceKey{}).(*fence)
+	if !ok || f == nil {
 		return write(ctx)
 	}
-	sess, err := cold.StartSession()
-	if err != nil {
-		return err
-	}
-	defer sess.EndSession(context.WithoutCancel(ctx))
-	_, err = sess.WithTransaction(ctx, func(sc context.Context) (any, error) {
-		if ferr := l.Fence(sc); ferr != nil {
+	_, err := f.sess.WithTransaction(ctx, func(sc context.Context) (any, error) {
+		if ferr := f.lease.Fence(sc); ferr != nil {
 			return nil, ferr
 		}
 		return nil, write(sc)
@@ -260,8 +255,23 @@ func markFenced(ctx context.Context, cold *mongo.Client, write func(context.Cont
 	return err
 }
 
+// fence is what a hold puts in its context: the lease, and the one archive
+// session every fenced write under it runs in. The session is named on the
+// lease row, so a hold killed in the middle of a mark does not leave the
+// evictor waiting out the transaction it left open, up to mongod's
+// transactionLifetimeLimitSeconds. See lease.RecordSession.
+type fence struct {
+	lease *lease.Lease
+	sess  *mongo.Session
+}
+
 func holdEvictorLease(ctx context.Context, cold *mongo.Client, feederID string) (context.Context, func(), error) {
 	l := lease.New(cold, "evictor", feederID)
+	sess, err := cold.StartSession()
+	if err != nil {
+		return nil, nil, fmt.Errorf("start a session on the archive: %w", err)
+	}
+	l.RecordSession(sess.ID())
 	deadline := time.Now().Add(2 * time.Minute)
 	said := false
 	for {
@@ -271,9 +281,11 @@ func holdEvictorLease(ctx context.Context, cold *mongo.Client, feederID string) 
 		}
 		var held *lease.ErrHeld
 		if !errors.As(err, &held) {
+			sess.EndSession(context.WithoutCancel(ctx))
 			return nil, nil, fmt.Errorf("take the evictor's lease: %w", err)
 		}
 		if time.Now().After(deadline) {
+			sess.EndSession(context.WithoutCancel(ctx))
 			return nil, nil, fmt.Errorf("an eviction sweep has held the evictor's lease for two minutes, "+
 				"and this cannot go ahead while one is removing documents: %w", err)
 		}
@@ -283,11 +295,12 @@ func holdEvictorLease(ctx context.Context, cold *mongo.Client, feederID string) 
 		}
 		select {
 		case <-ctx.Done():
+			sess.EndSession(context.WithoutCancel(ctx))
 			return nil, nil, ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}
-	held, lost := context.WithCancelCause(context.WithValue(ctx, fenceKey{}, l))
+	held, lost := context.WithCancelCause(context.WithValue(ctx, fenceKey{}, &fence{lease: l, sess: sess}))
 	kctx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -309,5 +322,6 @@ func holdEvictorLease(ctx context.Context, cold *mongo.Client, feederID string) 
 		<-done
 		lost(nil)
 		_ = l.Release(context.WithoutCancel(ctx))
+		sess.EndSession(context.WithoutCancel(ctx))
 	}, nil
 }
