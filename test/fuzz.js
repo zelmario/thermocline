@@ -1050,7 +1050,7 @@ function oneOp(i) {
   // Aggregate is weighted up because the join shapes live inside it, four of
   // its ten branches, and a defect has already come out of one of them. At an
   // even weight a round of fifty operations generated two joins.
-  const READS = [0, 1, 2, 3, 3, 3, 4, 5, 3, 4];
+  const READS = [0, 1, 2, 3, 3, 3, 4, 5, 3, 4, 21];
   const WRITES = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16, 16];
   // DDL is its own draw rather than a member of WRITES, because it is rare in
   // an application and every one of these changes what the router has cached
@@ -1394,6 +1394,27 @@ function oneOp(i) {
                     when: new Date(Date.UTC(2024, ri(12), 1 + ri(27))) };
       const op = 'insert straight after DDL ' + ser(doc);
       if (ask('insertAfterDDL', op, c => String(c.insertOne(doc).insertedId), 'seq')) contentsMatch('contents after an insert following DDL', op);
+      break;
+    }
+    case 21: {
+      // The newest N as a pipeline, with the options a find gets. The router
+      // sends this shape to the fast tier first and judges it on its answer,
+      // and the random pipelines of case 3 almost never are it: a $sort on the
+      // age field descending straight before a $limit. On 2026-11-28 that path,
+      // with readConcern snapshot, handed back the fast tier's short answer
+      // with no error, and no round had generated it.
+      //
+      // _id breaks ties, because when is a day and several documents share one:
+      // which of them a limit keeps is otherwise each server's own choice.
+      const M = modifiers();
+      const lim = 1 + ri(6);
+      const pl = [{ $match: F }, { $sort: { [AGE]: -1, _id: -1 } }, { $limit: lim }];
+      const opts = {};
+      if (M.hint) opts.hint = M.hint;
+      if (M.collation) opts.collation = M.collation;
+      if (M.readConcern) opts.readConcern = { level: M.readConcern };
+      ask('newest pipeline', 'aggregate ' + ser(pl) + (Object.keys(M).length ? ' with ' + ser(M) : ''),
+          c => c.aggregate(pl, opts).toArray(), 'seq');
       break;
     }
     case 20: {
