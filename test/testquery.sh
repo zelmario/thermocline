@@ -707,6 +707,10 @@ H "db.getSiblingDB(process.env.TC_DB).$TNS.insertMany([
 startRouter "$PERMISSIVE"
 TFROM=$(H "print(db.getSiblingDB(process.env.TC_DB).$TNS.find().sort({createdAt:1}).limit(1).toArray()[0].createdAt.toISOString())")
 cline watermark --config $CFG --ns $DB.$TNS --complete-from "$TFROM" >/dev/null
+# The router caches a claim for five seconds, and it read this one before it was
+# recorded. Without the wait every check below was answered as unclaimed, from
+# the archive, and the newest-first proof they are about was never reached.
+sleep 7
 chk "the newest two agree with the archive" \
     "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.find({_tcDeletedAt:{\$exists:false}}).sort({createdAt:-1}).limit(2).toArray().map(function (d) { return String(d._id) }).join(','))")" \
     "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.find({}).sort({createdAt:-1}).limit(2).toArray().map(function (d) { return String(d._id) }).join(','))")"
@@ -716,6 +720,16 @@ chk "the newest two agree with the archive" \
 chk "a bound inside the claim still agrees"  \
     "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({createdAt:{\$gte:new Date('$TWODAY')},_tcDeletedAt:{\$exists:false}}))")" \
     "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({createdAt:{\$gte:new Date('$TWODAY')}}))")"
+# The same newest-first question as a pipeline is sent to the fast tier first and
+# judged on its answer. Three asked, two held, so the proof fails and the archive
+# is asked instead. A snapshot read cannot be answered there, and the router used
+# to give up on the archive quietly and pass on the fast tier's two, with no
+# error: 0,1 where MongoDB answers 99,0,1.
+chk "the newest three as a pipeline agree" \
+    "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.aggregate([{\$match:{_tcDeletedAt:{\$exists:false}}},{\$sort:{createdAt:-1}},{\$limit:3}]).toArray().map(function (d) { return String(d._id) }).join(','))")" \
+    "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.aggregate([{\$sort:{createdAt:-1}},{\$limit:3}]).toArray().map(function (d) { return String(d._id) }).join(','))")"
+chk "and with readConcern snapshot they are refused, not short" "refused" \
+    "$(R "try { const r = db.getSiblingDB(process.env.TC_DB).runCommand({aggregate:'$TNS', pipeline:[{\$sort:{createdAt:-1}},{\$limit:3}], cursor:{}, readConcern:{level:'snapshot'}}); print(r.ok ? r.cursor.firstBatch.map(function (d) { return String(d._id) }).join(',') : (/snapshot/.test(r.errmsg) ? 'refused' : r.errmsg)) } catch (e) { print(/snapshot/.test(e.message) ? 'refused' : e.message) }")"
 stopDaemons
 H "db.getSiblingDB(process.env.TC_DB).$TNS.drop()" >/dev/null
 C "db.getSiblingDB(process.env.TC_DB).$TNS.drop()" >/dev/null

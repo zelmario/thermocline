@@ -677,6 +677,19 @@ func (c *conn) guardAggregate(ctx context.Context, msg *wire.Message, db string)
 					"ns", scope.primary, "err", err)
 				return out, true
 			}
+			// Refused below either way, but for its read concern, not for its
+			// bounds: telling a snapshot read to add a $match sends the caller
+			// after a remedy that changes nothing.
+			if errors.Is(err, errReadConcern) {
+				c.r.Stats.Refused.Add(1)
+				c.cls = ClassRefused
+				c.log.Warn("refused a read whose read concern the archive cannot honour", "ns", scope.primary, "err", err)
+				if out, rerr := c.r.commandError(msg.Header.RequestID, msg.Header.RequestID,
+					"thermocline: "+scope.primary+" needs the archive for this aggregation, because "+because+
+						", and "+concernReason(err)); rerr == nil {
+					return out, true
+				}
+			}
 			c.log.Warn("could not answer this aggregation from the archive, refusing instead",
 				"ns", scope.primary, "err", err)
 		}

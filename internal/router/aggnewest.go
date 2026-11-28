@@ -275,6 +275,26 @@ func (c *conn) interceptAggNewest(ctx context.Context, msg *wire.Message, db str
 		c.log.Debug("the archive rejected this aggregation; returning its own error", "ns", ns, "err", aerr)
 		return out, true
 	}
-	c.log.Warn("could not answer this aggregation from the archive", "ns", ns, "err", aerr)
-	return nil, false
+	// Refused, never passed on. The reply in hand is the fast tier's, and the
+	// proof above has just said it may be short. Returning nil here used to hand
+	// the caller that reply, so a snapshot read, or any archive the router could
+	// not reach, got the newest N the fast tier happened to hold, with no error.
+	// Measured: 0,1 where MongoDB answers 99,0,1.
+	const because = "the fast tier's own answer did not prove it holds the newest of them"
+	c.r.Stats.Refused.Add(1)
+	c.cls = ClassRefused
+	msgText := "thermocline: refusing this aggregation because " + because +
+		", and the archive could not answer it: " + aerr.Error() + "."
+	if errors.Is(aerr, errReadConcern) {
+		c.log.Warn("refused a read whose read concern the archive cannot honour", "ns", ns, "err", aerr)
+		msgText = "thermocline: " + ns + " needs the archive for this aggregation, because " + because +
+			", and " + concernReason(aerr)
+	} else {
+		c.log.Warn("could not answer this aggregation from the archive, refusing instead", "ns", ns, "err", aerr)
+	}
+	out, err := c.r.commandError(reply.Header.RequestID, msg.Header.RequestID, msgText)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
