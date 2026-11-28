@@ -76,7 +76,7 @@ type Feeder struct {
 	// recorded on the lease so a successor can end a flush this process was
 	// killed in the middle of. See lease.RecordSession.
 	flushSess *mongo.Session
-	log    *slog.Logger
+	log       *slog.Logger
 
 	// buffered work, flushed together
 	pending []pendingOp

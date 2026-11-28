@@ -39,6 +39,12 @@ func (o *OwnSession) Renew(ctx context.Context, hot *mongo.Client, kind string) 
 	return nil
 }
 
+var endDeadOnce sync.Once
+
+// EndedDeadSessions, when set, is told what the first registration of this
+// process ended, so the process can log it. See EndDeadSessions.
+var EndedDeadSessions func(n int, err error)
+
 // StartOwnSession opens a session, learns its uid and registers it as kind.
 // Transactions in it are committed with wc, the write concern their inserts
 // would have had outside one.
@@ -47,6 +53,14 @@ func (o *OwnSession) Renew(ctx context.Context, hot *mongo.Client, kind string) 
 // pool, and a transaction of anything else made in it would carry an lsid the
 // register names as this system's. See meta.Sessions.
 func StartOwnSession(ctx context.Context, hot *mongo.Client, kind string, wc *writeconcern.WriteConcern) (*OwnSession, string, error) {
+	// Before this process's first transaction, what a killed predecessor on
+	// this host left open. See EndDeadSessions.
+	endDeadOnce.Do(func() {
+		n, err := EndDeadSessions(ctx, hot)
+		if EndedDeadSessions != nil {
+			EndedDeadSessions(n, err)
+		}
+	})
 	opts := options.Session()
 	if wc != nil {
 		opts.SetDefaultTransactionOptions(options.Transaction().SetWriteConcern(wc))

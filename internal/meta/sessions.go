@@ -2,8 +2,10 @@ package meta
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -48,9 +50,14 @@ type SessionRecord struct {
 	ID string `bson:"_id"`
 	// UID is the hex of the session's uid as mongod gave it, when the
 	// registering process could learn it. See Ours.
-	UID       string    `bson:"uid,omitempty"`
-	Kind      string    `bson:"kind"`
-	At        time.Time `bson:"at"`
+	UID  string    `bson:"uid,omitempty"`
+	Kind string    `bson:"kind"`
+	At   time.Time `bson:"at"`
+	// Host and PID name the process that registered it, so that a process
+	// starting on the same host can end what a killed one left open. See
+	// EndDeadSessions. Removed once that is done.
+	Host      string    `bson:"host,omitempty"`
+	PID       int       `bson:"pid,omitempty"`
 	ExpiresAt time.Time `bson:"expiresAt"`
 }
 
@@ -75,7 +82,9 @@ func RegisterSession(ctx context.Context, hot *mongo.Client, lsid bson.Raw, kind
 	now := time.Now().UTC()
 	coll := hot.Database(DB).Collection(Sessions,
 		options.Collection().SetWriteConcern(writeconcern.Majority()))
-	set := bson.D{{Key: "kind", Value: kind}, {Key: "expiresAt", Value: now.Add(SessionKeep)}}
+	host, _ := os.Hostname()
+	set := bson.D{{Key: "kind", Value: kind}, {Key: "expiresAt", Value: now.Add(SessionKeep)},
+		{Key: "host", Value: host}, {Key: "pid", Value: os.Getpid()}}
 	if uid != "" {
 		set = append(set, bson.E{Key: "uid", Value: uid})
 	}
@@ -89,6 +98,69 @@ func RegisterSession(ctx context.Context, hot *mongo.Client, lsid bson.Raw, kind
 		return fmt.Errorf("register the %s session: %w", kind, err)
 	}
 	return nil
+}
+
+// EndDeadSessions ends the sessions that a process on this host registered and
+// is no longer running to finish.
+//
+// Every transaction this system makes on the fast tier is in a registered
+// session: the warmer's inserts and the router's copy-ups. A process killed
+// inside one, by SIGKILL, the OOM killer or a crash, leaves it open, and
+// mongod ends it only at transactionLifetimeLimitSeconds, sixty by default,
+// checked periodically. Until then the documents it was inserting are locked:
+// measured on the box, an insert of the same _id as a killed client's
+// uncommitted one returned after 72 seconds, and a copy-up is exactly that
+// insert. Ended here, before this process's first transaction, they are gone
+// at once.
+//
+// Only this host's, judged by whether the pid still runs this program, the
+// way a lease is. A process on a host that is gone is left to mongod's limit.
+// A record that has been dealt with loses its host and pid, so it is not
+// looked at again. Best effort: an error leaves things as they were before.
+func EndDeadSessions(ctx context.Context, hot *mongo.Client) (int, error) {
+	host, _ := os.Hostname()
+	if host == "" {
+		return 0, nil
+	}
+	coll := hot.Database(DB).Collection(Sessions)
+	cur, err := coll.Find(ctx, bson.D{{Key: "host", Value: host}, {Key: "pid", Value: bson.D{{Key: "$ne", Value: os.Getpid()}}}},
+		options.Find().SetProjection(bson.D{{Key: "_id", Value: 1}, {Key: "pid", Value: 1}}))
+	if err != nil {
+		return 0, fmt.Errorf("read the session register: %w", err)
+	}
+	var recs []SessionRecord
+	if err := cur.All(ctx, &recs); err != nil {
+		return 0, fmt.Errorf("read the session register: %w", err)
+	}
+	alive := map[int]bool{}
+	var lsids, ids bson.A
+	for _, r := range recs {
+		a, ok := alive[r.PID]
+		if !ok {
+			a = ProcessAlive(r.PID)
+			alive[r.PID] = a
+		}
+		if a {
+			continue
+		}
+		data, err := hex.DecodeString(r.ID)
+		if err != nil || len(data) != 16 {
+			continue
+		}
+		lsids = append(lsids, bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: data}}})
+		ids = append(ids, r.ID)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if err := hot.Database("admin").RunCommand(ctx, bson.D{{Key: "killSessions", Value: lsids}}).Err(); err != nil {
+		return 0, fmt.Errorf("end the sessions of processes no longer running: %w", err)
+	}
+	if _, err := coll.UpdateMany(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "host", Value: ""}, {Key: "pid", Value: ""}}}}); err != nil {
+		return len(ids), fmt.Errorf("mark the ended sessions: %w", err)
+	}
+	return len(ids), nil
 }
 
 // EnsureSessionIndexes keeps the register expiring.

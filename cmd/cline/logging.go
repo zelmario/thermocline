@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/zelmario/thermocline/internal/config"
+	"github.com/zelmario/thermocline/internal/meta"
 )
 
 // setupLogging picks where a daemon writes its logs.
@@ -41,6 +42,7 @@ func setupLogging(flagPath string, cfg config.Config, verbose bool) (*slog.Logge
 	}
 	if path == "" {
 		log := slog.New(handler(os.Stderr))
+		logEndedSessions(log)
 		// A daemon must not die of the signal that means "reopen your log".
 		//
 		// Go terminates the process for an unhandled SIGHUP, and the handler
@@ -77,9 +79,28 @@ func setupLogging(flagPath string, cfg config.Config, verbose bool) (*slog.Logge
 		return nil, nil, err
 	}
 	log := slog.New(handler(w))
+	logEndedSessions(log)
 	w.watchSIGHUP(log)
 	log.Info("logging to file", "path", path)
 	return log, func() { _ = w.Close() }, nil
+}
+
+// logEndedSessions says what this process's first registered session ended
+// of a killed predecessor's. See meta.EndDeadSessions.
+func logEndedSessions(log *slog.Logger) {
+	meta.EndedDeadSessions = func(n int, err error) {
+		switch {
+		case err != nil:
+			log.Warn("could not end the fast tier sessions of processes on this host no longer running",
+				"err", err,
+				"effect", "a transaction one was killed inside holds its documents until mongod's "+
+					"transactionLifetimeLimitSeconds, sixty seconds by default")
+		case n > 0:
+			log.Info("ended the fast tier sessions of processes on this host no longer running",
+				"sessions", n,
+				"meaning", "a process was killed and may have left a transaction open, holding its documents")
+		}
+	}
 }
 
 // logFile is an io.Writer over an append-only file that can be reopened in
