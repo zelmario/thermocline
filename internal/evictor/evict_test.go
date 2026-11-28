@@ -765,3 +765,87 @@ func TestSweepHeartbeatKeepsAndLosesTheLease(t *testing.T) {
 		t.Error("the sweep went on after another evictor took the lease")
 	}
 }
+
+// An evictor killed inside a step's delete transaction left it open on the
+// fast tier, and nothing ended it until mongod's transactionLifetimeLimitSeconds:
+// an application update of one of its documents waited 76.6 seconds on the box.
+// The successor ends the sessions its predecessor's notices name before it
+// judges them, so the update goes through at once and the document, never
+// deleted, keeps its announcement taken back.
+func TestASuccessorEndsTheDeleteAKilledEvictorLeftOpen(t *testing.T) {
+	hotURI, coldURI := os.Getenv("TC_TEST_HOT"), os.Getenv("TC_TEST_COLD")
+	if hotURI == "" || coldURI == "" {
+		t.Skip("set TC_TEST_HOT and TC_TEST_COLD to two tiers to run the open-delete test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	hot, err := mongo.Connect(options.Client().ApplyURI(hotURI))
+	if err != nil {
+		t.Fatalf("connect hot: %v", err)
+	}
+	t.Cleanup(func() { _ = hot.Disconnect(context.WithoutCancel(ctx)) })
+	cold, err := mongo.Connect(options.Client().ApplyURI(coldURI))
+	if err != nil {
+		t.Fatalf("connect cold: %v", err)
+	}
+	t.Cleanup(func() { _ = cold.Disconnect(context.WithoutCancel(ctx)) })
+
+	const ns = "tc_opendel.docs"
+	hc := hot.Database("tc_opendel").Collection("docs")
+	notices := cold.Database(meta.DB).Collection(meta.Evicting)
+	clear := func(c context.Context) {
+		_ = hc.Drop(c)
+		_, _ = notices.DeleteMany(c, bson.D{{Key: "_id", Value: bson.D{{Key: "$regex", Value: "^" + ns + "\\|"}}}})
+	}
+	clear(ctx)
+	t.Cleanup(func() { clear(context.WithoutCancel(ctx)) })
+	if err := hot.Database("tc_opendel").CreateCollection(ctx, "docs"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	id := bson.NewObjectID()
+	if _, err := hc.InsertOne(ctx, bson.D{{Key: "_id", Value: id}, {Key: "v", Value: 0}}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// The killed step: announced in its session, deleting in a transaction of
+	// it, and never heard from again. The session is neither committed nor
+	// ended, which is what mongod sees of a process killed -9.
+	e := &Evictor{hot: hot, cold: cold, cfg: config.EvictorConfig{FeederID: "tcopendel"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	sess, err := hot.StartSession()
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	step := e.stepPrefix() + bson.NewObjectID().Hex()
+	docID := meta.DocID(ns, rawIDValue(t, id))
+	if err := meta.AnnounceEvictionIn(ctx, cold, []string{docID}, step, meta.SessionHex(sess.ID()), ""); err != nil {
+		t.Fatalf("announce: %v", err)
+	}
+	if err := sess.StartTransaction(); err != nil {
+		t.Fatalf("start transaction: %v", err)
+	}
+	if _, err := hc.DeleteOne(mongo.NewSessionContext(ctx, sess), bson.D{{Key: "_id", Value: id}}); err != nil {
+		t.Fatalf("delete in the transaction: %v", err)
+	}
+
+	e.takeBackOrphans(ctx)
+
+	uctx, ucancel := context.WithTimeout(ctx, 10*time.Second)
+	defer ucancel()
+	t0 := time.Now()
+	res, err := hc.UpdateOne(uctx, bson.D{{Key: "_id", Value: id}}, bson.D{{Key: "$inc", Value: bson.D{{Key: "v", Value: 1}}}})
+	if err != nil {
+		t.Fatalf("the application's update of a document the killed step was deleting failed after %s: %v; "+
+			"it waits until mongod ends the transaction, a minute by default", time.Since(t0).Round(time.Millisecond), err)
+	}
+	if res.ModifiedCount != 1 {
+		t.Errorf("the update modified %d documents, want 1: the open delete went through", res.ModifiedCount)
+	}
+	have, err := meta.ReadEvictionNotices(ctx, cold, []string{docID}, nil)
+	if err != nil {
+		t.Fatalf("read notices: %v", err)
+	}
+	if have[docID] != 0 {
+		t.Errorf("the announcement of a delete that never happened still stands at %d", have[docID])
+	}
+}

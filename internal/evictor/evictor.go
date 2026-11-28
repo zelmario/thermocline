@@ -13,6 +13,7 @@ package evictor
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1318,6 +1319,49 @@ func (e *Evictor) stepPrefix() string {
 	return "evict:" + e.cfg.FeederID + ":"
 }
 
+// endAbandonedSteps ends, on the fast tier, the sessions a predecessor's
+// steps announced their deletes in.
+//
+// A step deletes in a transaction of its own session, and a process killed
+// inside one leaves it open: mongod ends it only at
+// transactionLifetimeLimitSeconds, sixty by default, and checks for that
+// periodically. Until then the documents it was deleting stay write-locked,
+// and the application's own update of one waits. Measured on the box: an
+// update of a document a killed client was deleting in a transaction
+// returned after 76.6 seconds. Ended here, the delete is gone at once, and
+// the oplog that takeBackOrphans then reads is the whole answer: an open
+// transaction wrote nothing there yet and now never will.
+//
+// Best effort. A session this process cannot end is left to mongod's limit,
+// which is what happened before.
+func (e *Evictor) endAbandonedSteps(ctx context.Context, recs []meta.EvictionNotice) {
+	seen := map[string]bool{}
+	var lsids bson.A
+	for _, r := range recs {
+		for _, h := range r.Sessions {
+			if h == "" || seen[h] {
+				continue
+			}
+			seen[h] = true
+			data, err := hex.DecodeString(h)
+			if err != nil || len(data) != 16 {
+				continue
+			}
+			lsids = append(lsids, bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: data}}})
+		}
+	}
+	if len(lsids) == 0 {
+		return
+	}
+	if err := e.hot.Database("admin").RunCommand(ctx, bson.D{{Key: "killSessions", Value: lsids}}).Err(); err != nil {
+		e.log.Warn("could not end the sessions a previous evictor's steps were deleting in",
+			"sessions", len(lsids), "err", err,
+			"effect", "a delete it left open holds its documents until mongod's transactionLifetimeLimitSeconds")
+		return
+	}
+	e.log.Info("ended the sessions a previous evictor's steps were deleting in", "sessions", len(lsids))
+}
+
 // takeBackOrphans withdraws announcements a predecessor made and never
 // deleted, as this evictor starts.
 //
@@ -1347,6 +1391,7 @@ func (e *Evictor) takeBackOrphans(ctx context.Context) {
 	if len(recs) == 0 {
 		return
 	}
+	e.endAbandonedSteps(ctx, recs)
 	type mine struct {
 		docID string
 		id    bson.RawValue
