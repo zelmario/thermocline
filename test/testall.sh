@@ -465,6 +465,51 @@ for _ in $(seq 1 16); do grep -q "mirroring" $LOGDIR/t_lease4.log 2>/dev/null &&
 chkrb "the lease is free again once the holder stops" "true" "$FREE"
 kill $LP 2>/dev/null; wait $LP 2>/dev/null
 
+echo "== a feeder killed inside a flush transaction =="
+# A flush is one archive transaction, and the lease row is written in it. A
+# feeder killed -9 mid-flush leaves that transaction open on the archive, and
+# mongod ends it only after transactionLifetimeLimitSeconds, sixty by default.
+# Until then the successor's claim waits on the row, and mirroring with it.
+# Measured on the box with the feeder killed every three minutes under the shop:
+# two of nineteen restarts waited 60s and 36s, and strict freshness refused about
+# 21,000 reads per application meanwhile.
+#
+# Held still here: a holder on this host whose pid is gone, its session named on
+# the row, and a transaction on that session that wrote the row and was never
+# ended, because the process holding it was killed -9.
+sleep 0 & DEADPID=$!; wait $DEADPID
+rm -f $LOGDIR/t_orphan_m.log $LOGDIR/t_orphan.log
+TC_HOSTNAME=$(hostname) TC_DEADPID=$DEADPID mongosh "$COLDU" --quiet --eval '
+  const id = "lease:feeder:test";
+  const m = db.getSiblingDB(process.env.TC_META).markers;
+  const s = db.getMongo().startSession();
+  m.deleteOne({_id: id});
+  m.insertOne({_id: id, owner: "killed", host: process.env.TC_HOSTNAME,
+               pid: Number(process.env.TC_DEADPID), since: new Date(), seen: new Date(),
+               session: s.id});
+  s.startTransaction();
+  s.getDatabase(process.env.TC_META).markers.updateOne({_id: id}, {$currentDate: {fenced: true}});
+  print("HOLDING");
+  sleep(120000);' > $LOGDIR/t_orphan_m.log 2>&1 &
+OMP=$!
+for _ in $(seq 1 40); do grep -q HOLDING $LOGDIR/t_orphan_m.log 2>/dev/null && break; sleep 0.25; done
+# Without this a broken setup passes the check below: no transaction is left
+# open, and the successor starts at once for that reason.
+chkrb "the killed holder's transaction is left open" "HOLDING" \
+      "$(grep -o HOLDING $LOGDIR/t_orphan_m.log 2>/dev/null || head -c 120 $LOGDIR/t_orphan_m.log)"
+kill -9 $OMP 2>/dev/null; wait $OMP 2>/dev/null
+OSTART=$(date +%s)
+cline feeder --config $CFG --log-file $LOGDIR/t_orphan.log &
+LP=$!
+OWAIT=none
+for _ in $(seq 1 60); do
+  grep -q "mirroring" $LOGDIR/t_orphan.log 2>/dev/null && { OWAIT=$(( $(date +%s) - OSTART )); break; }
+  sleep 0.5
+done
+chkrb "a successor does not wait out the killed one's transaction" "true" \
+      "$([ "$OWAIT" != none ] && [ "$OWAIT" -le 10 ] && echo true || echo "false (waited: ${OWAIT}, none is not within 30s)")"
+kill $LP 2>/dev/null; wait $LP 2>/dev/null
+
 echo "== SIGHUP rotation =="
 cline feeder --config $CFG --log-file $LOGDIR/t_hup.log &
 HP=$!; sleep 3

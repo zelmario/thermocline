@@ -104,6 +104,10 @@ type Lease struct {
 	owner string
 	host  string
 	pid   int
+	// session is the logical session this process writes its fenced
+	// transactions in, recorded with the claim so a successor can end one this
+	// process left open. See RecordSession.
+	session bson.Raw
 }
 
 // New returns a lease for a daemon kind ("feeder", "evictor") and its
@@ -121,6 +125,20 @@ func New(cold *mongo.Client, kind, id string) *Lease {
 	}
 }
 
+// RecordSession names the logical session this process runs its fenced
+// transactions in. Called before Take, so the claim carries it.
+//
+// A holder killed inside a transaction leaves that transaction open on the
+// archive, and nothing ends it until mongod's transactionLifetimeLimitSeconds,
+// sixty by default. Fence wrote the lease row in it, so the successor's Take
+// waits on that row for the whole minute, and mirroring with it. Measured on the
+// box, a feeder killed -9 every three minutes under the shop: 17 of 19 restarts
+// resumed within a tenth of a second, and the two that landed mid-flush waited
+// 60s and 36s (the second ended early by an archive step-down), with strict
+// freshness refusing about 21,000 reads per application meanwhile. With the
+// session on the row, the successor ends it with killSessions instead.
+func (l *Lease) RecordSession(id bson.Raw) { l.session = id }
+
 // docID is the row this lease lives in.
 func (l *Lease) docID() string { return "lease:" + l.kind + ":" + l.id }
 
@@ -132,6 +150,9 @@ type record struct {
 	PID   int       `bson:"pid"`
 	Seen  time.Time `bson:"seen"`
 	Since time.Time `bson:"since"`
+	// Session is the holder's recorded session, absent for a holder that
+	// recorded none. See RecordSession.
+	Session bson.Raw `bson:"session,omitempty"`
 	// Now is the archive's clock at the moment the row was read back, so
 	// staleness is worked out in the frame the row was written in.
 	Now time.Time `bson:"now"`
@@ -145,6 +166,7 @@ type record struct {
 // by _id and the pipeline decides whether this process gets to write its name
 // into it.
 func (l *Lease) Take(ctx context.Context) error {
+	l.endAbandonedTransaction(ctx)
 	err := l.take(ctx)
 	if mongo.IsDuplicateKeyError(err) {
 		// Two processes upserting a row that does not exist yet: one insert
@@ -167,6 +189,7 @@ func (l *Lease) take(ctx context.Context) error {
 				{Key: "pid", Value: bson.D{{Key: "$cond", Value: bson.A{mine, l.pid, "$pid"}}}},
 				{Key: "since", Value: bson.D{{Key: "$cond", Value: bson.A{mine, "$$NOW", "$since"}}}},
 				{Key: "seen", Value: bson.D{{Key: "$cond", Value: bson.A{mine, "$$NOW", "$seen"}}}},
+				{Key: "session", Value: bson.D{{Key: "$cond", Value: bson.A{mine, l.sessionValue(), "$session"}}}},
 				// Read back with the row, so whoever is judging it is not
 				// reading its own clock. See the package note.
 				{Key: "now", Value: "$$NOW"},
@@ -207,6 +230,47 @@ func (l *Lease) take(ctx context.Context) error {
 	return held
 }
 
+// sessionValue is what the row's session field is set to by this process: its
+// recorded session, or nothing.
+func (l *Lease) sessionValue() any {
+	if len(l.session) == 0 {
+		return "$$REMOVE"
+	}
+	return bson.D{{Key: "$literal", Value: l.session}}
+}
+
+// endAbandonedTransaction ends a transaction the previous holder left open,
+// when that holder is gone: dead on this host, or not seen for Stale. Read
+// first and without writing, because a write to the row is exactly what the
+// abandoned transaction blocks.
+//
+// Best effort. If the row cannot be read, or killSessions is refused, Take goes
+// on and waits the transaction out as it always did. A holder still running is
+// never touched: ending its session would abort a flush it is about to commit.
+func (l *Lease) endAbandonedTransaction(ctx context.Context) {
+	cur, err := l.coll.Aggregate(ctx, mongo.Pipeline{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "_id", Value: l.docID()}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "now", Value: "$$NOW"}}}},
+	})
+	if err != nil {
+		return
+	}
+	defer cur.Close(ctx)
+	if !cur.Next(ctx) {
+		return
+	}
+	var rec record
+	if cur.Decode(&rec) != nil || rec.Owner == "" || rec.Owner == l.owner || len(rec.Session) == 0 {
+		return
+	}
+	gone := rec.Host == l.host && rec.PID > 0 && !processAlive(rec.PID)
+	if !gone && rec.Now.Sub(rec.Seen) <= Stale {
+		return
+	}
+	_ = l.coll.Database().Client().Database("admin").RunCommand(ctx,
+		bson.D{{Key: "killSessions", Value: bson.A{rec.Session}}}).Err()
+}
+
 // canSteal reports whether the holder can be shown to be gone rather than
 // merely quiet. Only ever true for a holder on this host: another machine's
 // process cannot be looked up from here, and guessing is what the staleness
@@ -229,6 +293,7 @@ func (l *Lease) steal(ctx context.Context, from string) (bool, error) {
 			{Key: "pid", Value: l.pid},
 			{Key: "since", Value: "$$NOW"},
 			{Key: "seen", Value: "$$NOW"},
+			{Key: "session", Value: l.sessionValue()},
 		}}}})
 	if err != nil {
 		return false, fmt.Errorf("take the %s lease for %q from a process that has gone: %w",
@@ -260,7 +325,12 @@ func processAlive(pid int) bool {
 		// argv is NUL separated; the first entry is the program.
 		argv0, _, _ := strings.Cut(string(data), "\x00")
 		if argv0 == "" {
-			return true
+			// A zombie has no command line: it has exited and runs nothing,
+			// and only its parent has not collected it yet. That is the state
+			// a process killed -9 a moment ago is in, which is exactly when
+			// its successor starts. Anything else with no command line, a
+			// kernel thread on a reused pid, stays alive, the safe direction.
+			return !zombie(pid)
 		}
 		return filepath.Base(argv0) == filepath.Base(os.Args[0])
 	}
@@ -272,6 +342,23 @@ func processAlive(pid int) bool {
 	}
 	err = p.Signal(syscall.Signal(0))
 	return err == nil || errors.Is(err, os.ErrPermission)
+}
+
+// zombie reports whether a pid on this host has exited and is waiting to be
+// collected by its parent. The state is the field after the command name in
+// /proc/PID/stat, and the name is in parentheses and may hold spaces, so it is
+// read from after the last one.
+func zombie(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	s := string(data)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return false
+	}
+	return s[i+2] == 'Z'
 }
 
 // takeIfFree is the condition under which this process may write its name in:

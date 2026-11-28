@@ -57,11 +57,16 @@ func (f *Feeder) writeFlush(ctx context.Context, order []string,
 		total += len(models[ns])
 	}
 
-	sess, err := f.cold.StartSession()
-	if err != nil {
-		return nil, fmt.Errorf("start a session on the archive: %w", err)
+	// The feeder's own session when it has one, the one its lease names.
+	sess := f.flushSess
+	if sess == nil {
+		s, err := f.cold.StartSession()
+		if err != nil {
+			return nil, fmt.Errorf("start a session on the archive: %w", err)
+		}
+		defer s.EndSession(context.WithoutCancel(ctx))
+		sess = s
 	}
-	defer sess.EndSession(context.WithoutCancel(ctx))
 
 	bulk := options.BulkWrite().SetOrdered(true).SetBypassDocumentValidation(true)
 	// Each repair removes or replaces one operation, after one rewrite per

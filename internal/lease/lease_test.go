@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -300,5 +301,38 @@ func TestTwoTakingAMissingLeaseAtOnce(t *testing.T) {
 	}
 	for _, l := range held {
 		_ = l.Release(ctx)
+	}
+}
+
+// A process killed -9 a moment ago is a zombie until its parent collects it,
+// and a zombie has no command line. That read as alive, so a successor started
+// straight after the kill waited the whole window out for a process that was
+// already gone. No database needed: this is the host's own process table.
+func TestAZombieIsNotAlive(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc on this host")
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("cannot start a child: %v", err)
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	// Not collected yet, so it stays a zombie until Wait below.
+	deadline := time.Now().Add(5 * time.Second)
+	for !zombie(pid) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !zombie(pid) {
+		t.Fatalf("pid %d never became a zombie", pid)
+	}
+	if processAlive(pid) {
+		t.Errorf("a zombie was read as a live holder")
+	}
+	_ = cmd.Wait()
+	if zombie(os.Getpid()) || !processAlive(os.Getpid()) {
+		t.Errorf("this running process was read as gone")
 	}
 }

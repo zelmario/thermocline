@@ -72,6 +72,10 @@ type Feeder struct {
 	// see internal/lease.
 	hold   *lease.Lease
 	heldAt time.Time
+	// flushSess is the one archive session every flush transaction runs in,
+	// recorded on the lease so a successor can end a flush this process was
+	// killed in the middle of. See lease.RecordSession.
+	flushSess *mongo.Session
 	log    *slog.Logger
 
 	// buffered work, flushed together
@@ -551,6 +555,22 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 // Run tails the fast tier until ctx is cancelled. It reopens the stream on
 // recoverable errors, resuming from the last saved checkpoint.
 func (f *Feeder) Run(ctx context.Context) error {
+	// One session for every flush, named on the lease before it is taken. A
+	// session per flush would leave a successor nothing to name. See
+	// lease.RecordSession.
+	if f.hold != nil && f.cold != nil {
+		sess, err := f.cold.StartSession()
+		if err != nil {
+			return fmt.Errorf("start a session on the archive: %w", err)
+		}
+		f.flushSess = sess
+		defer func() {
+			f.flushSess = nil
+			sess.EndSession(context.WithoutCancel(ctx))
+		}()
+		f.hold.RecordSession(sess.ID())
+	}
+
 	// Before anything is mirrored, because the damage a second feeder does is
 	// done by mirroring. See internal/lease.
 	if err := f.hold.Take(ctx); err != nil {
