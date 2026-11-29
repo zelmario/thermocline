@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -76,6 +77,7 @@ func (f *Feeder) writeFlush(ctx context.Context, order []string,
 	for attempt := 0; attempt <= 2*total+10; attempt++ {
 		out := make(map[string]*mongo.BulkWriteResult, len(order))
 		failed := ""
+		var commitErr error
 		err := mongo.WithSession(ctx, sess, func(sc context.Context) error {
 			if err := sess.StartTransaction(); err != nil {
 				return err
@@ -101,8 +103,13 @@ func (f *Feeder) writeFlush(ctx context.Context, order []string,
 				}
 				out[ns] = res
 			}
-			return commit(sc, sess)
+			commitErr = commit(commitContext(sc), sess)
+			return commitErr
 		})
+		if commitErr != nil && sess == f.flushSess {
+			f.replaceFlushSession(ctx, commitErr)
+			sess = f.flushSess
+		}
 		if err == nil {
 			f.saidEventTooLarge = false
 			if f.saidWritesBlocked {
@@ -273,15 +280,67 @@ func (f *Feeder) writeEach(ctx context.Context, order []string,
 // commit commits, retrying only the commit when its outcome is unknown, which
 // is what the label means: the transaction may have committed, and retrying
 // the commit is safe where retrying the work would not be.
+//
+// Not once the context has ended: the driver fails that retry before sending
+// it, and the way it fails is what spoils the session, see replaceFlushSession.
 func commit(ctx context.Context, sess *mongo.Session) error {
 	for i := 0; ; i++ {
 		err := sess.CommitTransaction(ctx)
 		var le mongo.LabeledError
-		if err != nil && i < 5 && errors.As(err, &le) && le.HasErrorLabel("UnknownTransactionCommitResult") {
+		if err != nil && i < 5 && ctx.Err() == nil && errors.As(err, &le) &&
+			le.HasErrorLabel("UnknownTransactionCommitResult") {
 			continue
 		}
 		return err
 	}
+}
+
+// commitContext is the context a flush commits in. Tests replace it to make a
+// commit fail the way a primary replaced under it does.
+var commitContext = func(ctx context.Context) context.Context { return ctx }
+
+// replaceFlushSession swaps the flush session for a new one after a commit
+// that failed, ending the old one on the archive.
+//
+// The driver (v2.8.0, mongo/session.go CommitTransaction) returns a commit that
+// failed as a timeout before it updates the session, which it leaves marked as
+// committing, and a session marked so never moves a transaction past starting:
+// every statement of the next one carries startTransaction again, and the
+// second is refused. Measured on the box on 2026-11-29 with the archive's
+// primary frozen for 60 seconds at a time under the shop: the primary watch
+// ended a flush during its commit, the label on the first failure retried the
+// commit with the context already cancelled, the retry failed checking out a
+// connection, which the driver counts as a timeout, and the next flush on that
+// session failed with "Only servers in a sharded cluster can start a new
+// transaction at the active transaction number", 2 of 6 freezes in one run and
+// 1 of 7 in another. A commit that times out on its first try leaves the
+// transaction in progress as well, and then no flush could start one again
+// until the process restarted.
+//
+// The session's state cannot be read from outside the driver, so any failed
+// commit replaces it. The old one is killed rather than only ended, because a
+// transaction it left open holds the lease row until mongod's
+// transactionLifetimeLimitSeconds. Its commit may have landed, or may not,
+// and either is safe: the stream reopens from the checkpoint and writes the
+// same operations again.
+func (f *Feeder) replaceFlushSession(ctx context.Context, cause error) {
+	old := f.flushSess
+	sess, err := f.cold.StartSession()
+	if err != nil {
+		f.log.Warn("could not start a new archive session after a failed commit, keeping the old one",
+			"err", err, "commit_err", cause)
+		return
+	}
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = f.cold.Database("admin").RunCommand(kctx,
+		bson.D{{Key: "killSessions", Value: bson.A{old.ID()}}}).Err()
+	old.EndSession(kctx)
+	f.flushSess = sess
+	if f.hold != nil {
+		f.hold.RecordSession(sess.ID())
+	}
+	f.log.Debug("replaced the archive session after a failed commit", "commit_err", cause)
 }
 
 // tooLargeForCache says the archive's storage engine could not hold the

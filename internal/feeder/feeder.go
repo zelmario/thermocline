@@ -587,9 +587,10 @@ func (f *Feeder) Run(ctx context.Context) error {
 			return fmt.Errorf("start a session on the archive: %w", err)
 		}
 		f.flushSess = sess
+		// The one in use at the end, which a failed commit may have replaced.
 		defer func() {
+			f.flushSess.EndSession(context.WithoutCancel(ctx))
 			f.flushSess = nil
-			sess.EndSession(context.WithoutCancel(ctx))
 		}()
 		f.hold.RecordSession(sess.ID())
 	}
