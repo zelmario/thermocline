@@ -17,6 +17,7 @@ import (
 	"github.com/zelmario/thermocline/internal/feeder"
 	"github.com/zelmario/thermocline/internal/health"
 	"github.com/zelmario/thermocline/internal/pairing"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 	"github.com/zelmario/thermocline/internal/router"
 	"github.com/zelmario/thermocline/internal/tierver"
 	"github.com/zelmario/thermocline/internal/warmer"
@@ -68,7 +69,8 @@ func runAll(args []string) error {
 	ctx, cancel := context.WithCancel(sig)
 	defer cancel()
 
-	hot, err := connect(ctx, cfg.Hot.URI, "hot")
+	fastPrimary := primarywatch.New()
+	hot, err := connect(ctx, cfg.Hot.URI, "hot", fastPrimary.Monitor())
 	if err != nil {
 		return err
 	}
@@ -100,7 +102,7 @@ func runAll(args []string) error {
 	}
 
 	daemon("feeder", func(ctx context.Context, log *slog.Logger) error {
-		f := feeder.New(hot, cold, cfg.Feeder, log)
+		f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary)
 		if cfg.Feeder.StreamFrom == "secondary" {
 			stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("stream"))
 			if err != nil {
@@ -116,7 +118,7 @@ func runAll(args []string) error {
 	}
 
 	rlog := log.With("component", "router")
-	r := router.New(hot, cold, cfg.Router, rlog).WatchArchivePrimary(primary)
+	r := router.New(hot, cold, cfg.Router, rlog).WatchArchivePrimary(primary).WatchFastPrimary(fastPrimary)
 	if cfg.Router.LiveCache.Enabled && cfg.Router.LiveCache.StreamFrom == "secondary" {
 		stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("live"))
 		if err != nil {

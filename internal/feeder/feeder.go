@@ -34,6 +34,7 @@ import (
 	"github.com/zelmario/thermocline/internal/config"
 	"github.com/zelmario/thermocline/internal/lease"
 	"github.com/zelmario/thermocline/internal/meta"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 	"github.com/zelmario/thermocline/internal/watermark"
 )
 
@@ -61,12 +62,15 @@ var ErrResumePointLost = errors.New("the fast tier's oplog no longer reaches the
 
 // Feeder mirrors one fast tier into one cold tier.
 type Feeder struct {
-	hot   *mongo.Client
-	cold  *mongo.Client
-	cfg   config.FeederConfig
-	cp    *checkpoint.Store
-	pos   *checkpoint.Positions
-	marks *watermark.Store
+	hot *mongo.Client
+	// primary is the fast tier client's view of its primary, which gives up a
+	// getMore left waiting on a member that was replaced. Nil bounds nothing.
+	primary *primarywatch.Watch
+	cold    *mongo.Client
+	cfg     config.FeederConfig
+	cp      *checkpoint.Store
+	pos     *checkpoint.Positions
+	marks   *watermark.Store
 	// hold is what stops a second feeder with this id running beside this one.
 	// Two of them read every delete twice, and an eviction is announced once:
 	// see internal/lease.
@@ -420,6 +424,17 @@ type changeEvent struct {
 }
 
 // New builds a Feeder. It does not contact either cluster.
+// WatchPrimary bounds the change stream by the fast tier's primary: a getMore
+// still waiting on a member the driver has seen replaced is given up and the
+// stream reopened. A primary that hangs answers nothing and closes nothing, and
+// measured on the box on 2026-11-29 with it frozen for 25 seconds, the feeder
+// published nothing for all 25 although the set had a new primary after 10:
+// every read the router sent to the archive meanwhile was refused as not fresh.
+func (f *Feeder) WatchPrimary(w *primarywatch.Watch) *Feeder {
+	f.primary = w
+	return f
+}
+
 func New(hot, cold *mongo.Client, cfg config.FeederConfig, log *slog.Logger) *Feeder {
 	return &Feeder{
 		hot:   hot,
@@ -654,6 +669,12 @@ func (f *Feeder) Run(ctx context.Context) error {
 						"clear the checkpoint; clearing it on its own makes mirroring start from now and "+
 						"hides the gap instead of closing it")
 			}
+		} else if errors.Is(err, primarywatch.ErrReplaced) {
+			// Reopened at once: the driver already selects the new primary,
+			// and every second waited is a second the archive falls behind.
+			f.log.Warn("the fast tier's primary was replaced while the change stream waited on it, reopening",
+				"err", err)
+			continue
 		} else {
 			f.log.Error("change stream ended, reopening", "err", err)
 		}
@@ -883,9 +904,11 @@ func (f *Feeder) runOnce(ctx context.Context) error {
 	// writes the one before. See readStream.
 	items := make(chan []streamItem, 1)
 	rctx, stopReader := context.WithCancel(ctx)
+	// Each getMore is bounded by the primary it went to. See primarywatch.
+	wait, bound := f.primary.NewReader(rctx)
 	readerDone := make(chan struct{})
-	go readStream(rctx, stream, items, readerDone)
-	defer func() { stopReader(); <-readerDone }()
+	go readStream(rctx, wait, bound, stream, items, readerDone)
+	defer func() { stopReader(); <-readerDone; bound.Close() }()
 	var batch []streamItem
 
 	for {

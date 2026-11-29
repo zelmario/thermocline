@@ -9,6 +9,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/zelmario/thermocline/internal/primarywatch"
 )
 
 // maxEventDoc is the largest document the stream carries whole. A larger one
@@ -23,6 +25,9 @@ const maxEventDoc = 4 << 20
 // The stream is read through stream and fills through hot. They may be
 // different nodes: a fill reads a snapshot at the position the stream has
 // reached, which every member that delivered it has.
+// WatchPrimary bounds the cache's change stream by the fast tier's primary.
+func (c *Cache) WatchPrimary(w *primarywatch.Watch) { c.primary = w }
+
 func (c *Cache) Run(ctx context.Context, hot, stream *mongo.Client, skip func(ns string) bool, log *slog.Logger) {
 	for ctx.Err() == nil {
 		err := c.follow(ctx, hot, stream, skip, log)
@@ -75,6 +80,11 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func
 		return err
 	}
 	defer func() { _ = cs.Close(context.WithoutCancel(ctx)) }()
+	// Each getMore is bounded by the fast tier's primary, so a stream left on
+	// a member that hangs is given up once the set has replaced it. See
+	// primarywatch.
+	wait, bound := c.primary.NewReader(ctx)
+	defer bound.Close()
 	fctx, stopFills := context.WithCancel(ctx)
 	fs := newFillState()
 	workers := c.startFills(fctx, hot, fs)
@@ -100,7 +110,10 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func
 		// only hand out and take back: the reads run on the workers.
 		c.collect(fs)
 		c.dispatch(fs)
-		if cs.TryNext(ctx) {
+		bound.Begin()
+		got := cs.TryNext(wait)
+		bound.End()
+		if got {
 			batchN++
 			batchBytes += len(cs.Current)
 			biggest = max(biggest, len(cs.Current))
@@ -143,6 +156,9 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func
 				batchN, batchBytes = 0, 0
 			}
 			continue
+		}
+		if bound.Replaced() {
+			return primarywatch.ErrReplaced
 		}
 		if err := cs.Err(); err != nil {
 			return err

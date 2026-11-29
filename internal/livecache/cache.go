@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/zelmario/thermocline/internal/primarywatch"
 )
 
 // fillWindow is how much more than a request an entry is filled with, so the
@@ -21,7 +23,9 @@ const fillWindow = 50
 // Cache holds the views. One goroutine, the applier, changes entries; readers
 // take the lock only to look.
 type Cache struct {
-	mu sync.Mutex
+	// primary bounds the change stream. See WatchPrimary. Nil bounds nothing.
+	primary *primarywatch.Watch
+	mu      sync.Mutex
 
 	maxBytes int
 	bytes    int

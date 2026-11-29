@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
 	"github.com/zelmario/thermocline/internal/checkpoint"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 )
 
 // The merged read, the unwaited point read and the live cache's merged fill
@@ -470,7 +471,24 @@ func (r *Router) followTouchesOnce(ctx context.Context) error {
 	// Every entry after from is on its way, so a window from it is known once
 	// the oplog has been read to the window's end.
 	r.touches.startAt(checkpoint.PackTS(from))
-	for cur.Next(ctx) {
+	// One getMore at a time, each bounded by the primary it went to, so a
+	// member that hangs is left once the set has replaced it. Next would chain
+	// getMores inside one call and look busy on a healthy idle oplog. Measured
+	// on 2026-11-29 with the primary frozen for 90 seconds: this read stayed
+	// on it for 67, and every merged read meanwhile asked the oplog instead,
+	// which halved a client's round trips through the router.
+	wait, bound := r.fastPrimary.NewReader(ctx)
+	defer bound.Close()
+	for {
+		bound.Begin()
+		got := cur.TryNext(wait)
+		bound.End()
+		if !got {
+			if cur.Err() != nil || cur.ID() == 0 {
+				break
+			}
+			continue
+		}
 		var e oplogTouch
 		if err := cur.Decode(&e); err != nil {
 			return err
@@ -507,6 +525,9 @@ func (r *Router) followTouchesOnce(ctx context.Context) error {
 			// one has been seen.
 			r.touches.advanceIn(at, true, e.T)
 		}
+	}
+	if bound.Replaced() {
+		return primarywatch.ErrReplaced
 	}
 	if err := cur.Err(); err != nil {
 		return err

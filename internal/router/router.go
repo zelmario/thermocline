@@ -35,6 +35,7 @@ import (
 	"github.com/zelmario/thermocline/internal/config"
 	"github.com/zelmario/thermocline/internal/livecache"
 	"github.com/zelmario/thermocline/internal/meta"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 	"github.com/zelmario/thermocline/internal/promote"
 	"github.com/zelmario/thermocline/internal/watermark"
 	"github.com/zelmario/thermocline/internal/wire"
@@ -125,6 +126,9 @@ type Router struct {
 	// runs out can tell a stopped feeder from one an election silenced. Nil
 	// unless WatchArchivePrimary was called, which reads as never.
 	archivePrimary *PrimaryWatch
+	// fastPrimary is the fast tier client's view of its primary. See
+	// fastPrimaryElected. Nil bounds nothing.
+	fastPrimary *primarywatch.Watch
 	// posLive watches the published position move, which is how this decides
 	// whether the feeder is still running. It is a watcher rather than a
 	// reading because the alternative compares this host's clock against the
@@ -782,6 +786,7 @@ func (r *Router) Listen(ctx context.Context) error {
 		if r.liveStream != nil {
 			stream = r.liveStream
 		}
+		r.live.WatchPrimary(r.fastPrimary)
 		r.goSafely("keeping the live cache up to date", func() { r.live.Run(ctx, r.hot, stream, r.liveSkip, r.log) })
 		r.log.Info("live cache on", "max_bytes", r.cfg.LiveCache.MaxBytes,
 			"max_staleness", r.cfg.LiveCache.MaxStaleness.D().String(),
@@ -2540,7 +2545,7 @@ func (r *Router) primaryMoved(by string) {
 			ctx, cancel := context.WithTimeout(context.Background(), primaryProbeWait)
 			defer cancel()
 			if err := r.movedOff(ctx); err != nil {
-				r.log.Warn("the fast tier refused a command as not primary, and which member took over could not be resolved",
+				r.log.Warn("the pinned fast tier member stopped being primary, and which member took over could not be resolved",
 					"pinned", r.currentPrimary(), "err", err)
 			}
 		})

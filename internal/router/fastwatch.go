@@ -10,6 +10,7 @@ import (
 
 	"github.com/zelmario/thermocline/internal/cache"
 	"github.com/zelmario/thermocline/internal/checkpoint"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 	"github.com/zelmario/thermocline/internal/tierver"
 )
 
@@ -246,7 +247,20 @@ func (r *Router) followChanges(ctx context.Context, after bson.Raw) (bson.Raw, e
 	defer func() { _ = cs.Close(context.WithoutCancel(ctx)) }()
 	r.watching.Store(true)
 
-	for cs.Next(ctx) {
+	// One getMore at a time, each bounded by the primary it went to. See
+	// followTouchesOnce.
+	wait, bound := r.fastPrimary.NewReader(ctx)
+	defer bound.Close()
+	for {
+		bound.Begin()
+		got := cs.TryNext(wait)
+		bound.End()
+		if !got {
+			if cs.Err() != nil || cs.ID() == 0 {
+				break
+			}
+			continue
+		}
 		var ev struct {
 			OperationType string `bson:"operationType"`
 			NS            struct {
@@ -297,6 +311,9 @@ func (r *Router) followChanges(ctx context.Context, after bson.Raw) (bson.Raw, e
 				r.forgetEverythingIn(ev.NS.DB)
 			}
 		}
+	}
+	if bound.Replaced() {
+		return after, primarywatch.ErrReplaced
 	}
 	return after, cs.Err()
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/zelmario/thermocline/internal/evictor"
 	"github.com/zelmario/thermocline/internal/feeder"
 	"github.com/zelmario/thermocline/internal/pairing"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 	"github.com/zelmario/thermocline/internal/router"
 	"github.com/zelmario/thermocline/internal/tierver"
 	"github.com/zelmario/thermocline/internal/warmer"
@@ -182,7 +183,8 @@ func runFeeder(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	hot, err := connect(ctx, cfg.Hot.URI, "hot")
+	fastPrimary := primarywatch.New()
+	hot, err := connect(ctx, cfg.Hot.URI, "hot", fastPrimary.Monitor())
 	if err != nil {
 		return err
 	}
@@ -204,7 +206,7 @@ func runFeeder(args []string) error {
 
 	log.Info("connected to both tiers", "feeder", cfg.Feeder.ID)
 
-	f := feeder.New(hot, cold, cfg.Feeder, log)
+	f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary)
 	if cfg.Feeder.StreamFrom == "secondary" {
 		stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("stream"))
 		if err != nil {
@@ -395,7 +397,8 @@ func runRouter(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	hot, err := connect(ctx, cfg.Hot.URI, "hot")
+	fastPrimary := primarywatch.New()
+	hot, err := connect(ctx, cfg.Hot.URI, "hot", fastPrimary.Monitor())
 	if err != nil {
 		return err
 	}
@@ -411,7 +414,7 @@ func runRouter(args []string) error {
 
 	warnIfArchiveReadPreferenceIgnored(cfg.Cold.URI, log)
 
-	r := router.New(hot, cold, cfg.Router, log).WatchArchivePrimary(primary)
+	r := router.New(hot, cold, cfg.Router, log).WatchArchivePrimary(primary).WatchFastPrimary(fastPrimary)
 	if cfg.Router.LiveCache.Enabled && cfg.Router.LiveCache.StreamFrom == "secondary" {
 		stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("live"))
 		if err != nil {

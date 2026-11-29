@@ -5,6 +5,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/zelmario/thermocline/internal/primarywatch"
 )
 
 // streamItem is one thing the change stream handed over: an event, an empty
@@ -34,8 +36,11 @@ type streamItem struct {
 // holds is bounded by two getMores.
 //
 // It is the stream's only reader, and it ends when ctx does or the stream
-// fails, closing done.
-func readStream(ctx context.Context, stream *mongo.ChangeStream, out chan<- []streamItem, done chan<- struct{}) {
+// fails, closing done. Each getMore runs under wait, which bound cancels when
+// the member it went to was replaced; that ends the stream with
+// primarywatch.ErrReplaced rather than a cancellation, which the feeder would
+// read as being told to stop.
+func readStream(ctx, wait context.Context, bound *primarywatch.Reader, stream *mongo.ChangeStream, out chan<- []streamItem, done chan<- struct{}) {
 	defer close(done)
 	send := func(b []streamItem) bool {
 		select {
@@ -47,7 +52,10 @@ func readStream(ctx context.Context, stream *mongo.ChangeStream, out chan<- []st
 	}
 	var batch []streamItem
 	for {
-		if stream.TryNext(ctx) {
+		bound.Begin()
+		got := stream.TryNext(wait)
+		bound.End()
+		if got {
 			batch = append(batch, streamItem{
 				ev:       append(bson.Raw(nil), stream.Current...),
 				token:    append(bson.Raw(nil), stream.ResumeToken()...),
@@ -65,6 +73,9 @@ func readStream(ctx context.Context, stream *mongo.ChangeStream, out chan<- []st
 			return
 		}
 		item := streamItem{token: append(bson.Raw(nil), stream.ResumeToken()...), err: stream.Err()}
+		if bound.Replaced() {
+			item.err = primarywatch.ErrReplaced
+		}
 		if !send(append(batch, item)) {
 			return
 		}
