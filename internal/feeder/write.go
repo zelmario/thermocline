@@ -18,6 +18,7 @@ import (
 	"github.com/zelmario/thermocline/internal/health"
 	"github.com/zelmario/thermocline/internal/lease"
 	"github.com/zelmario/thermocline/internal/meta"
+	"github.com/zelmario/thermocline/internal/primarywatch"
 )
 
 // markCaughtUp records that the fast tier has nothing left to mirror.
@@ -394,12 +395,38 @@ func mergeNotices(a, b map[string][]bson.Timestamp) map[string][]bson.Timestamp 
 	return a
 }
 
-// flush applies every buffered operation to the cold tier.
+// flush applies every buffered operation to the cold tier, bounded by the
+// archive's primary: a flush still waiting on a member the archive's driver has
+// seen replaced is given up, and the stream reopens from the checkpoint, which
+// mirroring being idempotent makes safe. A primary that hangs answers nothing
+// and closes nothing. Measured on the box on 2026-11-29 with the archive's
+// primary frozen for 60 seconds: the set elected a new one 12 seconds in, which
+// took writes at 22, and the feeder published nothing for the whole 60, so
+// reads the router sent to the archive meanwhile were refused as not fresh.
+// Seven such freezes under the shop cost the two applications 833 errors before
+// this and 249 after it, with the feeder back 2 seconds after the new primary
+// took writes.
+//
+// The error says the primary was replaced rather than that a context was
+// cancelled, which the feeder would read as being told to stop.
+func (f *Feeder) flush(ctx context.Context) (err error) {
+	bctx, bound := f.coldPrimary.NewReader(ctx)
+	defer bound.Close()
+	bound.Begin()
+	defer func() {
+		if err != nil && bound.Replaced() {
+			err = fmt.Errorf("%w: %v", primarywatch.ErrReplaced, err)
+		}
+	}()
+	return f.flushBuffered(bctx)
+}
+
+// flushBuffered is flush without the bound.
 //
 // Writes are ordered on purpose. An insert followed by a delete of the same
 // document can land in one batch, and an unordered bulk write is free to apply
 // them the wrong way round.
-func (f *Feeder) flush(ctx context.Context) error {
+func (f *Feeder) flushBuffered(ctx context.Context) error {
 	retries := f.dueRetries(ctx)
 	if len(f.pending) == 0 && len(retries) == 0 {
 		return nil

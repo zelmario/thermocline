@@ -66,11 +66,13 @@ type Feeder struct {
 	// primary is the fast tier client's view of its primary, which gives up a
 	// getMore left waiting on a member that was replaced. Nil bounds nothing.
 	primary *primarywatch.Watch
-	cold    *mongo.Client
-	cfg     config.FeederConfig
-	cp      *checkpoint.Store
-	pos     *checkpoint.Positions
-	marks   *watermark.Store
+	// coldPrimary is the archive client's, which bounds a flush the same way.
+	coldPrimary *primarywatch.Watch
+	cold        *mongo.Client
+	cfg         config.FeederConfig
+	cp          *checkpoint.Store
+	pos         *checkpoint.Positions
+	marks       *watermark.Store
 	// hold is what stops a second feeder with this id running beside this one.
 	// Two of them read every delete twice, and an eviction is announced once:
 	// see internal/lease.
@@ -435,6 +437,12 @@ func (f *Feeder) WatchPrimary(w *primarywatch.Watch) *Feeder {
 	return f
 }
 
+// WatchArchivePrimary bounds each flush by the archive's primary. See flush.
+func (f *Feeder) WatchArchivePrimary(w *primarywatch.Watch) *Feeder {
+	f.coldPrimary = w
+	return f
+}
+
 func New(hot, cold *mongo.Client, cfg config.FeederConfig, log *slog.Logger) *Feeder {
 	return &Feeder{
 		hot:   hot,
@@ -672,7 +680,7 @@ func (f *Feeder) Run(ctx context.Context) error {
 		} else if errors.Is(err, primarywatch.ErrReplaced) {
 			// Reopened at once: the driver already selects the new primary,
 			// and every second waited is a second the archive falls behind.
-			f.log.Warn("the fast tier's primary was replaced while the change stream waited on it, reopening",
+			f.log.Warn("a tier's primary was replaced while the feeder waited on it, reopening from the checkpoint",
 				"err", err)
 			continue
 		} else {

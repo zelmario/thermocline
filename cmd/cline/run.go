@@ -76,7 +76,8 @@ func runAll(args []string) error {
 	}
 	defer disconnect(hot, log)
 	primary := router.NewPrimaryWatch()
-	cold, err := connect(ctx, cfg.Cold.URI, "cold", primary.Monitor())
+	coldPrimary := primarywatch.New()
+	cold, err := connect(ctx, cfg.Cold.URI, "cold", primary.Monitor(), coldPrimary.Monitor())
 	if err != nil {
 		return err
 	}
@@ -102,7 +103,7 @@ func runAll(args []string) error {
 	}
 
 	daemon("feeder", func(ctx context.Context, log *slog.Logger) error {
-		f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary)
+		f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary).WatchArchivePrimary(coldPrimary)
 		if cfg.Feeder.StreamFrom == "secondary" {
 			stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("stream"))
 			if err != nil {

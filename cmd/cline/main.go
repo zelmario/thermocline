@@ -190,7 +190,8 @@ func runFeeder(args []string) error {
 	}
 	defer disconnect(hot, log)
 
-	cold, err := connect(ctx, cfg.Cold.URI, "cold")
+	coldPrimary := primarywatch.New()
+	cold, err := connect(ctx, cfg.Cold.URI, "cold", coldPrimary.Monitor())
 	if err != nil {
 		return err
 	}
@@ -206,7 +207,7 @@ func runFeeder(args []string) error {
 
 	log.Info("connected to both tiers", "feeder", cfg.Feeder.ID)
 
-	f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary)
+	f := feeder.New(hot, cold, cfg.Feeder, log).WatchPrimary(fastPrimary).WatchArchivePrimary(coldPrimary)
 	if cfg.Feeder.StreamFrom == "secondary" {
 		stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("stream"))
 		if err != nil {
@@ -548,19 +549,38 @@ func appName(suffix appSuffix) string {
 	return name
 }
 
-// connect takes at most one monitor, which the router uses to watch the
-// archive, and options of its own.
+// connect takes the monitors that watch the tier's topology, and options of
+// its own.
+// topologyMonitors hands each topology change to every monitor, since a client
+// takes one. Only TopologyDescriptionChanged is used here.
+func topologyMonitors(ms []*event.ServerMonitor) *event.ServerMonitor {
+	if len(ms) == 1 {
+		return ms[0]
+	}
+	return &event.ServerMonitor{TopologyDescriptionChanged: func(e *event.TopologyDescriptionChangedEvent) {
+		for _, m := range ms {
+			if m.TopologyDescriptionChanged != nil {
+				m.TopologyDescriptionChanged(e)
+			}
+		}
+	}}
+}
+
 func connect(ctx context.Context, uri, name string, extra ...any) (*mongo.Client, error) {
 	opts := options.Client().ApplyURI(uri).SetAppName(appName(""))
+	var monitors []*event.ServerMonitor
 	for _, x := range extra {
 		switch x := x.(type) {
 		case appSuffix:
 			opts.SetAppName(appName(x))
 		case *event.ServerMonitor:
-			opts.SetServerMonitor(x)
+			monitors = append(monitors, x)
 		case connectOption:
 			x(opts)
 		}
+	}
+	if len(monitors) > 0 {
+		opts.SetServerMonitor(topologyMonitors(monitors))
 	}
 	client, err := mongo.Connect(opts)
 	if err != nil {

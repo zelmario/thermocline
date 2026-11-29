@@ -1,6 +1,6 @@
-// Package primarywatch tells the components that read the fast tier when its
-// driver has seen the primary replaced, so a read waiting on the old one can
-// be given up rather than wait for it.
+// Package primarywatch tells the components that wait on a tier when its
+// driver has seen the primary replaced, so a read or a write waiting on the old
+// one can be given up rather than wait for it.
 //
 // A primary that hangs, rather than stepping down or dying, answers nothing
 // and closes nothing: its kernel still accepts connections and acknowledges
@@ -97,8 +97,8 @@ func (w *Watch) next() (<-chan struct{}, time.Time) {
 	return w.replaced, w.at
 }
 
-// Reader bounds a long-running read, such as a change stream or a tailable
-// cursor, by the primary it was reading from. Each wait on the server is
+// Reader bounds a wait on a server, such as a change stream's getMore or a
+// flush of writes, by the primary it went to. Each wait on the server is
 // wrapped in Begin and End; a wait still running Grace after the primary was
 // replaced, and begun before that, cancels the context Context returned.
 //
@@ -117,7 +117,7 @@ var ErrReplaced = errReplaced{}
 type errReplaced struct{}
 
 func (errReplaced) Error() string {
-	return "the fast tier's primary was replaced while this read was waiting on it, " +
+	return "the primary was replaced while this was waiting on it, " +
 		"and the member did not answer within the grace a stepped-down member needs"
 }
 
