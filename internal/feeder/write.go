@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -708,6 +709,21 @@ func (f *Feeder) resolveDeletes(ctx context.Context) error {
 		}
 	}
 
+	// The positions this process has already claimed an announcement for, and
+	// not yet written off or still writing off. A stream reopened from the
+	// saved checkpoint inside this process reads those deletes again, and each
+	// one is the eviction it was the first time. Asked before the announcement
+	// for the reason the record is: the claim from the first pass is still
+	// counted against the announcement, so the replay finds none left, and it
+	// used to read the eviction as the application's delete and tombstone the
+	// archive's only copy. Measured on the box on 2026-11-29 with the fast
+	// tier's primary frozen under the shop: 16 evicted orders tombstoned in one
+	// reopen, every one of them a live order the shop then could not find.
+	claimed := func(id string, at bson.Timestamp) bool {
+		return slices.Contains(f.spentNotices[id], at) || slices.Contains(f.owedNotices[id], at) ||
+			slices.Contains(f.writingOff[id], at)
+	}
+
 	var unannounced int
 	// Which namespaces the unannounced ones were in, because that is the only
 	// question worth asking about them. See recheckKindOnUnannounced.
@@ -715,6 +731,10 @@ func (f *Feeder) resolveDeletes(ctx context.Context) error {
 	for n, slot := range slots {
 		missed := f.lookupMissed[ids[n]]
 		delete(f.lookupMissed, ids[n])
+		if claimed(ids[n], f.pending[slot].at) {
+			f.pending[slot].kind = classifyDelete(true, f.cfg.UnannouncedDeletes)
+			continue
+		}
 		if recorded[keys[n]] {
 			f.pending[slot].kind = classifyDelete(true, f.cfg.UnannouncedDeletes)
 			f.counters.replayedEvictions++

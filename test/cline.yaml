@@ -36,6 +36,9 @@ feeder:
     - "shop.order_events"
     - "shop.tprobe"
     - "shop.tacct"
+    # testfailover.sh: evictions mirrored and then replayed when the stream
+    # reopens before a checkpoint covers them.
+    - "shop.tfreplay"
     # testrouter.sh: a tiered collection deliberately left off the fast tier, to
     # check the router still names it in the catalog and reads it.
     - "shop.tcatalog"
@@ -522,6 +525,8 @@ evictor:
     - ns: "shop.orders"
       older_than: 40m
     - ns: "shop.tcs"
+      older_than: 40m
+    - ns: "shop.tfreplay"
       older_than: 40m
     # testevict.sh: the collection a cursor is held open over while a sweep
     # takes its documents off the fast tier.

@@ -539,6 +539,58 @@ unfreezeCold
 for _ in $(seq 1 60); do [ "$(coldPrimary)" != "none" ] && break; sleep 1; done
 stopFeeder
 
+echo "== evictions mirrored, then replayed when the stream reopens =="
+# The feeder spends an eviction's announcement when it mirrors the delete and
+# writes that off only once a checkpoint covers it, so that a replay still finds
+# the announcement standing. A reopen inside the same process replays from the
+# saved checkpoint too, and it used to keep the spends of the pass before: the
+# replay found the announcement already claimed by its own earlier pass, read
+# the eviction as the application's delete and tombstoned the archive's only
+# copy. Found on 2026-11-29 with the fast tier's primary frozen under the shop:
+# 16 evicted orders tombstoned in one reopen, 16 seconds after the checkpoint.
+# The suites save a checkpoint every second, which is why none of them met it;
+# this section saves one a minute so the evictions sit inside the window.
+RPNS=tfreplay
+RPCFG=/root/cline_fo_replay.yaml
+docker exec $NODE bash -c "sed 's/checkpoint_every: 1s/checkpoint_every: 60s/' $BASE > $RPCFG"
+H "db.getSiblingDB('shop').$RPNS.drop()" >/dev/null
+C "db.getSiblingDB('shop').$RPNS.drop()" >/dev/null
+docker exec $NODE rm -f /var/log/cline/fo_rp.log
+docker exec -d $NODE cline feeder --config $RPCFG --log-file /var/log/cline/fo_rp.log
+# Old enough for the 40m rule by their _id, which is what the rule reads.
+H "const t=Math.floor(Date.now()/1000)-7200; const docs=[];
+   for (let i=0;i<20;i++) docs.push({_id:ObjectId(t.toString(16).padStart(8,'0')+i.toString(16).padStart(16,'0')), i:i});
+   db.getSiblingDB('shop').$RPNS.insertMany(docs)" >/dev/null
+for _ in $(seq 1 30); do [ "$(C "print(db.getSiblingDB('shop').$RPNS.countDocuments({}))")" = "20" ] && break; sleep 1; done
+chk "  the archive holds the twenty"                    "20" "$(C "print(db.getSiblingDB('shop').$RPNS.countDocuments({}))")"
+docker exec $NODE cline evictor --config $RPCFG --once --health-timeout 20s > /dev/null 2>&1
+chk "  the evictor took them off the fast tier"         "0" "$(H "print(db.getSiblingDB('shop').$RPNS.countDocuments({}))")"
+# Mirrored and spent, and no checkpoint since: the next one is a minute away.
+#
+# Then the fast tier's primary hung rather than stepped down. A step-down does
+# not end a change stream, which reads on from the member that is a secondary
+# now; a member that answers nothing does, once its set has elected another and
+# the feeder gives the wait up. Paused from here, which is why this suite runs on
+# the host.
+sleep 3
+P=$(primaryNow)
+PC=$(for c in $(docker ps --format '{{.Names}}'); do
+  [ "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $c)" = "${P%:*}" ] && echo $c; done | head -1)
+trap 'docker unpause $PC >/dev/null 2>&1; unfreezeAll; unfreezeCold; stopFeeder; cleanup' EXIT
+docker pause $PC >/dev/null
+for _ in $(seq 1 60); do
+  [ "$(docker exec $NODE grep -c 'resuming from checkpoint' /var/log/cline/fo_rp.log)" -ge 2 ] && break
+  sleep 0.5
+done
+docker unpause $PC >/dev/null
+waitForPrimary
+chk "  the feeder reopened its stream"                  "yes" \
+    "$([ "$(docker exec $NODE grep -c 'resuming from checkpoint' /var/log/cline/fo_rp.log)" -ge 2 ] && echo yes || echo no)"
+sleep 5
+chk "  the archive still holds all twenty live"         "20" \
+    "$(C "print(db.getSiblingDB('shop').$RPNS.countDocuments({_tcDeletedAt:{\$exists:false}}))")"
+stopFeeder
+
 echo
 echo "================================"
 echo "PASS $PASS   FAIL $FAIL"
