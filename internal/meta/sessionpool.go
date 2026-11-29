@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
@@ -23,6 +25,45 @@ type OwnSession struct {
 	S   *mongo.Session
 	uid string
 	at  time.Time
+	// spoiled says a transaction in it failed in the way that leaves the
+	// driver's session unusable. See Spoil.
+	spoiled atomic.Bool
+}
+
+// Spoil marks the session unusable when err says a transaction in it failed
+// as a timeout, and reports whether it did.
+//
+// The driver (v2.8.0, mongo/session.go CommitTransaction) returns a commit
+// that failed as a timeout before it updates the session, and leaves the
+// session marked as committing. In a session marked so, no later transaction
+// moves past starting: every statement carries startTransaction again, and the
+// commit is taken as already done and never sent. A transaction of one
+// statement, as a warm and a copy-up are, then reports success and is never
+// committed. Measured with the driver on 2026-11-29: WithTransaction returned
+// no error and the document it inserted was not there. WithTransaction
+// commits without the caller's deadline, so here the timeout can only be the
+// network's, rarer than the feeder's (see feeder.replaceFlushSession), and
+// silent when it happens. The session's state cannot be read from outside the
+// driver, so any timeout counts, the statement's included.
+func (o *OwnSession) Spoil(err error) bool {
+	if o == nil || err == nil || !mongo.IsTimeout(err) {
+		return false
+	}
+	o.spoiled.Store(true)
+	return true
+}
+
+// Spoiled reports whether Spoil marked the session.
+func (o *OwnSession) Spoiled() bool { return o != nil && o.spoiled.Load() }
+
+// Retire ends on the server what a spoiled session may have left open: a
+// transaction whose first commit timed out is still open there, and holds what
+// it wrote until mongod's transactionLifetimeLimitSeconds. Killed rather than
+// ended, see StartOwnSession. Best effort.
+func (o *OwnSession) Retire(hot *mongo.Client) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = hot.Database("admin").RunCommand(ctx, bson.D{{Key: "killSessions", Value: bson.A{o.S.ID()}}}).Err()
 }
 
 // Renew writes the session's record again once SessionRenew has passed since
@@ -152,6 +193,14 @@ func (p *SessionPool) Get(ctx context.Context) (*OwnSession, error) {
 // Put returns a lent session.
 func (p *SessionPool) Put(o *OwnSession) {
 	if p == nil || o == nil {
+		return
+	}
+	// Not lent again: see Spoil. Its place in the bound goes to a new one.
+	if o.Spoiled() {
+		o.Retire(p.hot)
+		p.mu.Lock()
+		p.opened--
+		p.mu.Unlock()
 		return
 	}
 	// WithTransaction aborts on every error it returns, but a transaction a

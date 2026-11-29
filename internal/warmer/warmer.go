@@ -84,6 +84,11 @@ type Warmer struct {
 func (w *Warmer) session(ctx context.Context) (*mongo.Session, error) {
 	w.sessMu.Lock()
 	defer w.sessMu.Unlock()
+	// One a warm spoiled is replaced. See meta.OwnSession.Spoil.
+	if w.sess.Spoiled() {
+		w.sess.Retire(w.hot)
+		w.sess = nil
+	}
 	if w.sess != nil {
 		// Renewed, because the record expires meta.SessionKeep after it was
 		// written and a warmer runs as long as cline run does. One that failed
@@ -1384,6 +1389,17 @@ func (w *Warmer) claimMoved(rule config.WarmRule) {
 			"namespace, or the warm runs longer than warmer.residency protects what it copies")
 }
 
+// spoilSession marks the warmer's session spoiled when a warm in it failed as
+// a timeout, so the next batch opens another. See meta.OwnSession.Spoil.
+func (w *Warmer) spoilSession(sess *mongo.Session, err error) {
+	w.sessMu.Lock()
+	defer w.sessMu.Unlock()
+	if w.sess != nil && w.sess.S == sess && w.sess.Spoil(err) {
+		w.log.Warn("a warm in the warmer's session failed as a timeout, opening another session",
+			"err", err, "why", "the driver can leave such a session unable to commit what is written in it")
+	}
+}
+
 // sessionFor is the session a batch is warmed in, or nil when any document in
 // it is too large for its event to keep lsid. See meta.SessionDocMax.
 func (w *Warmer) sessionFor(ctx context.Context, docs []sourceDoc) (*mongo.Session, error) {
@@ -1425,6 +1441,7 @@ func (w *Warmer) writeInSession(ctx context.Context, sess *mongo.Session, ns str
 	inserted, _, err := promote.ManyInSession(ctx, sess, hot, raw)
 	since(&w.pace.insert, ti)
 	if err != nil {
+		w.spoilSession(sess, err)
 		return 0, fmt.Errorf("warm %s: %w", ns, err)
 	}
 	w.log.Debug("warmed", "ns", ns, "inserted", inserted, "already_present", len(raw)-inserted)

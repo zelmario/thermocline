@@ -493,6 +493,7 @@ func (r *Router) copyUpMatching(ctx context.Context, ns string, filter bson.Raw,
 		var err error
 		if sess != nil {
 			n, skipped, err = promote.ManyInSession(ctx, sess.S, hot, docs)
+			sess.Spoil(err)
 		} else {
 			n, skipped, err = promote.Many(ctx, hot, docs)
 		}

@@ -195,6 +195,7 @@ func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, se
 	if sess != nil {
 		var n int
 		n, _, err = promote.ManyInSession(ctx, sess.S, r.hot.Database(db).Collection(coll), []bson.Raw{doc})
+		sess.Spoil(err)
 		inserted = n == 1
 	} else {
 		inserted, err = promote.One(ctx, r.hot.Database(db).Collection(coll,
