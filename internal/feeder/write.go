@@ -84,7 +84,15 @@ func (f *Feeder) markBatchEnd(ctx context.Context, tok bson.Raw) {
 		if f.lastInTxn || f.lastCTRun > 1 {
 			return
 		}
-		if grouped, err := f.groupedAt(ctx, ts); err != nil || grouped {
+		// Bounded by the fast tier's primary, like the getMore that brought
+		// the batch: a primary that hangs would otherwise hold mirroring for
+		// as long as it hangs, though the set elected around it in seconds.
+		// Given up, the time is not claimed, which costs one poll.
+		gctx, bound := f.primary.NewReader(ctx)
+		bound.Begin()
+		grouped, err := f.groupedAt(gctx, ts)
+		bound.Close()
+		if err != nil || grouped {
 			return
 		}
 	}
@@ -187,6 +195,21 @@ func (f *Feeder) flushAndCheckpoint(ctx context.Context) error {
 		return err
 	}
 
+	// Everything after the flush asks the archive too, so it is bounded by the
+	// archive's primary the same way the flush is. Measured on the box on
+	// 2026-11-29 with the archive's primary frozen for 60 seconds under the
+	// shop: in 3 of 6 freezes the flush was not what hung, the position
+	// publication after it was, and the feeder stood still for the whole 60
+	// seconds instead of the 12 the set took to elect around it. A goroutine
+	// dump 25 seconds into a freeze had it in checkpoint.(*Positions).Save.
+	//
+	// What is given up here is a hint, a lease renewal or a checkpoint, and
+	// the next flush reaches the new primary. Only a checkpoint save that did
+	// not land ends the stream, as it did before.
+	ctx, bound := f.coldPrimary.NewReader(ctx)
+	defer bound.Close()
+	bound.Begin()
+
 	// Renewed here because this is the one place both the busy path and the
 	// idle one pass through, and losing it has to stop mirroring rather than be
 	// noticed at the next restart. See internal/lease.
@@ -230,10 +253,22 @@ func (f *Feeder) flushAndCheckpoint(ctx context.Context) error {
 	// it reached mongod returned an error for a save that had landed, so they
 	// were neither: the restart resumed past their deletes and nothing wrote
 	// them off. The same stop one step later is what settleOwed is for.
+	//
+	// Except by the primary it went to: a save waiting on a member the set has
+	// replaced is given up, and asked about below on the new one.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), owedGrace)
+	stopBound := context.AfterFunc(ctx, func() {
+		if bound.Replaced() {
+			cancel()
+		}
+	})
 	err := f.cp.Save(sctx, f.cfg.ID, f.lastToken, f.lastEventAt, ckSkew, ckSkewKnown,
 		f.lastTokenNS, f.lastTokenTS)
+	stopBound()
 	cancel()
+	if err != nil && bound.Replaced() {
+		err = fmt.Errorf("%w: %v", primarywatch.ErrReplaced, err)
+	}
 	if err != nil {
 		// And a save that timed out may have landed too, so it is asked
 		// rather than assumed. Holding this token means it is saved.

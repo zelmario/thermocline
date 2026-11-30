@@ -82,7 +82,16 @@ func (f *Feeder) prefetch(ctx context.Context, ops []pendingOp) (wait func()) {
 				}
 				for cur.Next(pctx) {
 				}
-				_ = cur.Close(context.WithoutCancel(pctx))
+				// Closing a cursor the budget cut short sends killCursors to
+				// the member that holds it, and with no deadline that waits
+				// for as long as the member hangs. Measured on the box on
+				// 2026-11-30, archive primary frozen 60 seconds: the flush
+				// was given up as replaced, then waited on this lane in
+				// BatchCursor.KillCursor until the member thawed, and
+				// mirroring stood still for the whole freeze.
+				kctx, kcancel := context.WithTimeout(context.WithoutCancel(pctx), prefetchBudget)
+				_ = cur.Close(kctx)
+				kcancel()
 			}
 		}()
 	}
