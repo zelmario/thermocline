@@ -79,6 +79,23 @@ waitMirrored() {
   echo "  WARN  the archive never reached $1 live documents, last saw ${n:-none}"
 }
 
+# waitCaughtUp waits until the feeder's published position is past this
+# instant, before a section stops it. Those sections ask a stopped feeder that
+# had caught up, and a fixed sleep does not promise that under load: in a
+# LIVE sweep on 2026-11-30 the position stood behind the evictor's deletes
+# when the feeder was stopped 3 seconds after them, the router read the
+# feeder as behind rather than stopped, and strict refused the delete the
+# section starts from, 12 checks in all.
+waitCaughtUp() {
+  local now
+  now=$(date +%s%3N)
+  for _ in $(seq 1 60); do
+    [ "$(C "const p=db.getSiblingDB(process.env.TC_META).positions.findOne({_id:'test'}); print(!!(p && p.at && p.at.getTime() >= $now))")" = "true" ] && return 0
+    sleep 0.5
+  done
+  echo "  WARN  the feeder's position never passed $now"
+}
+
 # This suite measures the barrier itself: how long a read waits, what it logs
 # and when it gives up. Giving up answers from the archive only under
 # router.freshness: permissive; the default since 2026-10-12 is strict, which
@@ -893,6 +910,7 @@ snapCtr() { curl -s http://127.0.0.1:$PDASH/api/snapshot | grep -o "\"$1\"[: ]*[
 SQ="print(db.getSiblingDB(process.env.TC_DB).$SNS.find({}).sort({n:-1}).limit(8).toArray().map(d=>d._id).join(','))"
 # Two merged reads make the namespace one whose reads are asked ahead.
 R "$SQ" >/dev/null; R "$SQ" >/dev/null
+waitCaughtUp
 kill -STOP $FP
 H "db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:0, n:-1, when:new Date(Date.UTC(2031,0,1))})" >/dev/null
 R "db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:500, n:999, when:new Date(Date.UTC(2024,0,1))})" >/dev/null
@@ -976,6 +994,7 @@ mergeSix() { # $1 target, $2 the $merge options: prints what the target holds af
 }
 deleteSix() { R "print(db.getSiblingDB(process.env.TC_DB).$MNS.deleteMany({_id:{\$in:[1,2,3,4,5,6]}}).deletedCount)"; }
 
+waitCaughtUp
 kill -STOP $FP
 chk "stopped: the application deletes the six"        "6"         "$(deleteSix)"
 chk "stopped: the archive still holds them live"      "0 6"       "$(liveIn H $MNS) $(liveIn C $MNS)"
@@ -1051,6 +1070,7 @@ for _ in $(seq 1 40); do
 done
 cline watermark --config $STRICTCFG --ns $DB.$PNS --complete-from 2030-01-01T00:00:00Z >/dev/null 2>&1
 sleep 7
+waitCaughtUp
 kill -STOP $FP
 R "db.getSiblingDB(process.env.TC_DB).$PNS.updateOne({_id:5},{\$set:{status:'closed'}})" >/dev/null
 chk "the archive still holds it open"                  "open" \
