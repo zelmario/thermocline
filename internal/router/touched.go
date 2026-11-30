@@ -467,7 +467,18 @@ func (r *Router) followTouchesOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = cur.Close(context.WithoutCancel(ctx)) }()
+	// Closed within a bound. A getMore given up on a hung primary leaves the
+	// cursor open on it, and killCursors with no deadline waited there until
+	// the member thawed, which kept this read stopped for the whole hang the
+	// bound below is there to cut short. Measured on the box on 2026-11-30,
+	// fast tier primary frozen 60 seconds: in 6 of 6 freezes a goroutine dump
+	// at 25 seconds had this Close in BatchCursor.KillCursor, and the read
+	// started again only at the thaw.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = cur.Close(cctx)
+		cancel()
+	}()
 	// Every entry after from is on its way, so a window from it is known once
 	// the oplog has been read to the window's end.
 	r.touches.startAt(checkpoint.PackTS(from))
