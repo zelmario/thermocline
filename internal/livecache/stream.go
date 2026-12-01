@@ -49,6 +49,21 @@ func (c *Cache) Run(ctx context.Context, hot, stream *mongo.Client, skip func(ns
 		if ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, errBackToSecondary) {
+			// Planned, and reopened at once: the rest after a stalled
+			// secondary is over and router.live_cache.stream_from says where
+			// the stream belongs.
+			log.Info("reading the live cache's change stream from a secondary again, starting it with nothing cached")
+			continue
+		}
+		if errors.Is(err, primarywatch.ErrStalled) {
+			// Reopened at once on the primary, as the feeder does: every
+			// second waited is a second the cache answers nothing.
+			log.Warn("the secondary the live cache's change stream was on stopped answering, "+
+				"reading from the primary for a while with nothing cached",
+				"err", err, "for", secondaryRest, "stall_bound", secondaryStall)
+			continue
+		}
 		log.Warn("the live cache's change stream stopped, starting it again with nothing cached",
 			"err", err)
 		select {
