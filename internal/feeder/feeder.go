@@ -909,18 +909,29 @@ func (f *Feeder) runOnce(ctx context.Context) error {
 
 	watcher := f.hot
 	onSecondary := f.stream != nil && !time.Now().Before(f.onPrimaryUntil)
-	octx, ocancel := ctx, context.CancelFunc(func() {})
 	if onSecondary {
 		watcher = f.stream
-		// Opened under the stall bound too: the driver can still select a
-		// secondary that has stopped answering, and the aggregate that opens
-		// the stream would wait on it like a getMore.
-		octx, ocancel = context.WithTimeoutCause(ctx, secondaryStall, primarywatch.ErrStalled)
 	}
+	// The aggregate that opens the stream is bounded like the getMores after
+	// it: by the primary it went to, and on a secondary by the stall bound.
+	// Unbounded, it waited on a member that had stopped answering. Measured on
+	// the Docker test box on 2026-12-01: the stream's secondary had become the
+	// primary and was frozen, the stall bound moved the stream to the
+	// primary 11 seconds in, the driver had not yet heard of an election and
+	// sent the aggregate to the same frozen member, and the feeder mirrored
+	// nothing until the thaw, 49 seconds later.
+	octx, obound := f.primary.NewReader(ctx)
+	if onSecondary {
+		obound.StallAfter(secondaryStall)
+	}
+	obound.Begin()
 	stream, err := watcher.Watch(octx, f.pipeline(), opts)
-	ocancel()
-	if err != nil && onSecondary && errors.Is(context.Cause(octx), primarywatch.ErrStalled) && ctx.Err() == nil {
-		return fmt.Errorf("%w: open change stream: %v", primarywatch.ErrStalled, err)
+	obound.End()
+	ocause := context.Cause(octx)
+	obound.Close()
+	if err != nil && ctx.Err() == nil &&
+		(errors.Is(ocause, primarywatch.ErrStalled) || errors.Is(ocause, primarywatch.ErrReplaced)) {
+		return fmt.Errorf("%w: open change stream: %v", ocause, err)
 	}
 	if err != nil {
 		if (len(token) > 0 || startAt != nil) && checkpoint.ResumePointGone(err) {

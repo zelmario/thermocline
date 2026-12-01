@@ -107,15 +107,21 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, onSeconda
 		}}},
 	}
 	opts := options.ChangeStream().SetFullDocument(options.UpdateLookup).SetMaxAwaitTime(5 * time.Millisecond)
-	octx, ocancel := ctx, context.CancelFunc(func() {})
+	// The aggregate that opens the stream is bounded like the getMores after
+	// it. See the feeder's runOnce, where an unbounded one waited 49 seconds
+	// on a frozen primary.
+	octx, obound := c.primary.NewReader(ctx)
 	if onSecondary {
-		octx, ocancel = context.WithTimeoutCause(ctx, secondaryStall, primarywatch.ErrStalled)
+		obound.StallAfter(secondaryStall)
 	}
+	obound.Begin()
 	cs, err := stream.Watch(octx, pipeline, opts)
-	ocancel()
+	obound.End()
+	ocause := context.Cause(octx)
+	obound.Close()
 	if err != nil {
-		if onSecondary && errors.Is(context.Cause(octx), primarywatch.ErrStalled) && ctx.Err() == nil {
-			return fmt.Errorf("%w: open change stream: %v", primarywatch.ErrStalled, err)
+		if ctx.Err() == nil && (errors.Is(ocause, primarywatch.ErrStalled) || errors.Is(ocause, primarywatch.ErrReplaced)) {
+			return fmt.Errorf("%w: open change stream: %v", ocause, err)
 		}
 		return err
 	}
