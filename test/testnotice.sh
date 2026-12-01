@@ -55,6 +55,19 @@ notices() { C "print(db.getSiblingDB(process.env.TC_META).evicting.countDocument
 noticeRows() { C "print(db.getSiblingDB(process.env.TC_META).evicting.countDocuments({_id:'$1'}))"; }
 
 echo "== setup: the feeder stopped, so nothing races the checks =="
+# Stopped at a checkpoint it can resume from, a token, because the section
+# that has it spend the announcements replays the evictions from there. A
+# sweep leaves one from the suites before this. Run first on its worker, as
+# test/quick.sh runs it, there was none: the feeder started from now, never
+# read the evictions, and "the announcements are spent once it catches up"
+# failed every time, on the tree before any change as well.
+hasToken() { C "const r=db.getSiblingDB(process.env.TC_META).checkpoints.findOne({_id:'test'}); print(!!(r && r.token))"; }
+if [ "$(hasToken)" != "true" ]; then
+  cline feeder --config $CFG >/dev/null 2>&1 & SFP=$!
+  for _ in $(seq 1 40); do [ "$(hasToken)" = "true" ] && break; sleep 0.5; done
+  kill $SFP 2>/dev/null; wait $SFP 2>/dev/null
+fi
+chkv "the feeder has a checkpoint to resume from" "true" "$(hasToken)"
 pkill -f "cline feeder --config $WDIR/" 2>/dev/null
 for _ in $(seq 1 20); do pgrep -f "cline feeder --config $WDIR/" >/dev/null 2>&1 || break; sleep 0.5; done
 chkv "no feeder is running" "0" "$(pgrep -cf "cline feeder --config $WDIR/" || true)"
