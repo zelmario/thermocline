@@ -337,6 +337,108 @@ func TestEvictionLeavesADocumentChangedSinceMirrored(t *testing.T) {
 	}
 }
 
+// What a short delete left is asked inside its transaction. Asked after the
+// commit, a copy-up that put an evicted document back in that moment was
+// counted as left, and the evicted document's announcement was taken back
+// although its delete had landed: the feeder read the eviction as the
+// application's delete and tombstoned the archive's copy. Seen on the Docker
+// test box on 2026-12-01 as "announced=200 deleted=199 changed_since=2".
+//
+// The copy-up is put in the moment by afterDelete, which runs between the
+// delete and the question.
+func TestCopyUpAfterAShortDeleteKeepsTheEvictedNotice(t *testing.T) {
+	hotURI, coldURI := os.Getenv("TC_TEST_HOT"), os.Getenv("TC_TEST_COLD")
+	if hotURI == "" || coldURI == "" {
+		t.Skip("set TC_TEST_HOT and TC_TEST_COLD to two tiers to run the copy-up test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	hot, err := mongo.Connect(options.Client().ApplyURI(hotURI))
+	if err != nil {
+		t.Fatalf("connect hot: %v", err)
+	}
+	t.Cleanup(func() { _ = hot.Disconnect(context.WithoutCancel(ctx)) })
+	cold, err := mongo.Connect(options.Client().ApplyURI(coldURI))
+	if err != nil {
+		t.Fatalf("connect cold: %v", err)
+	}
+	t.Cleanup(func() { _ = cold.Disconnect(context.WithoutCancel(ctx)) })
+
+	const ns = "tc_copyback.docs"
+	hc := hot.Database("tc_copyback").Collection("docs")
+	cc := cold.Database("tc_copyback").Collection("docs")
+	notices := cold.Database(meta.DB).Collection(meta.Evicting)
+	t.Cleanup(func() {
+		c := context.WithoutCancel(ctx)
+		_ = hc.Drop(c)
+		_ = cc.Drop(c)
+		_, _ = notices.DeleteMany(c, bson.D{{Key: "_id", Value: bson.D{{Key: "$regex", Value: "^" + ns + "\\|"}}}})
+	})
+	_ = hc.Drop(ctx)
+	_ = cc.Drop(ctx)
+
+	// Both as mirrored when compared. changed is changed by the application
+	// after the announcement, so the delete leaves it: the short delete.
+	same, changed := bson.NewObjectID(), bson.NewObjectID()
+	for _, id := range []bson.ObjectID{same, changed} {
+		if _, err := hc.InsertOne(ctx, bson.D{{Key: "_id", Value: id}, {Key: "v", Value: "as mirrored"}}); err != nil {
+			t.Fatalf("insert hot: %v", err)
+		}
+		if _, err := cc.InsertOne(ctx, bson.D{{Key: "_id", Value: id}, {Key: "v", Value: "as mirrored"}}); err != nil {
+			t.Fatalf("insert cold: %v", err)
+		}
+	}
+	var cands []candidate
+	for _, id := range []bson.ObjectID{same, changed} {
+		raw := rawIDValue(t, id)
+		cands = append(cands, candidate{id: raw, docID: meta.DocID(ns, raw)})
+	}
+
+	e := &Evictor{hot: hot, cold: cold, cfg: config.EvictorConfig{FeederID: "test"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	e.beforeDelete = func() {
+		if _, err := hc.UpdateOne(context.WithoutCancel(ctx), bson.D{{Key: "_id", Value: changed}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: "changed"}}}}); err != nil {
+			t.Errorf("change a document after the announcement: %v", err)
+		}
+	}
+	e.afterDelete = func() {
+		// A copy-up of the evicted document, as the router makes one.
+		if _, err := hc.InsertOne(context.WithoutCancel(ctx),
+			bson.D{{Key: "_id", Value: same}, {Key: "v", Value: "as mirrored"}}); err != nil {
+			t.Errorf("copy the evicted document back up: %v", err)
+		}
+	}
+	removed, err := e.evict(ctx, ns, hc, cands)
+	if err != nil {
+		t.Fatalf("evict: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("evict removed %d, want 1", removed)
+	}
+	// A withdrawal leaves the row and takes its pending count down, so the
+	// count is what says whether a delete is still expected.
+	pending := func(docID string) int64 {
+		var row struct {
+			Pending *int64 `bson:"pending"`
+		}
+		if err := notices.FindOne(ctx, bson.D{{Key: "_id", Value: docID}}).Decode(&row); err != nil {
+			return 0
+		}
+		if row.Pending == nil {
+			return 1
+		}
+		return *row.Pending
+	}
+	if n := pending(cands[0].docID); n < 1 {
+		t.Error("the evicted document's announcement was taken back because a copy-up put it back " +
+			"after the delete; the feeder reads its delete as the application's")
+	}
+	if n := pending(cands[1].docID); n != 0 {
+		t.Errorf("the changed document, which the delete left, is still announced (pending %d)", n)
+	}
+}
+
 // A document near the 16MB limit is still evicted. Since each delete insists on
 // the exact document, carrying it whole in the filter made the delete command
 // larger than the limit, and the batch failed on every sweep after: eviction of

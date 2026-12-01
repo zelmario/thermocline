@@ -53,6 +53,11 @@ type Evictor struct {
 
 	marks   *watermark.Store
 	limiter *limiter
+	// beforeDelete runs between a step's announcement and its delete, and
+	// afterDelete between the delete and the question of what it left, for a
+	// test to put an application write or a copy-up in those moments. Nil
+	// outside tests.
+	beforeDelete, afterDelete func()
 	// hold is what keeps two sweeps from overlapping, and heldAt paces its
 	// renewal. See RunOnce and keepLease.
 	hold   *lease.Lease
@@ -1019,19 +1024,33 @@ func (e *Evictor) removeChunk(ctx context.Context, ns string, hotColl *mongo.Col
 		}
 		models[i] = mongo.NewDeleteOneModel().SetFilter(filter).SetCollation(simpleCollation)
 	}
+	if e.beforeDelete != nil {
+		e.beforeDelete()
+	}
 	var res *mongo.BulkWriteResult
 	var err error
+	// What the delete left, asked inside its transaction when there is one.
+	// See the comment where it is used.
+	var left []candidate
+	inTxn := false
 	if sess := present[0].session; sess != nil {
 		// In a transaction of the step's own session, so the delete events
 		// carry it and the feeder can tell them from an application's delete
 		// of the same document. See meta.EvictionNotice.Accepts.
 		defer endSession(ctx, present)
-		res, err = deleteInSession(ctx, sess, hotColl, models)
+		held := func(sc context.Context, docs []candidate) []candidate {
+			return e.stillHeld(sc, ns, hotColl, docs)
+		}
+		res, left, err = deleteInSession(ctx, sess, hotColl, models, present, held)
+		inTxn = true
 	} else {
 		res, err = meta.ParallelBulkWrite(ctx, hotColl, models)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("delete from fast tier %s: %w", ns, err)
+	}
+	if e.afterDelete != nil {
+		e.afterDelete()
 	}
 	e.log.Debug("evicted", "ns", ns, "deleted", res.DeletedCount)
 	if int(res.DeletedCount) < len(present) {
@@ -1057,7 +1076,22 @@ func (e *Evictor) removeChunk(ctx context.Context, ns string, hotColl *mongo.Col
 		// application deleted the 41st. The notice now names this step's
 		// session, which the delete above is made in, so a delete outside it
 		// does not spend it. See meta.EvictionNotice.Accepts.
-		left := e.stillHeld(ctx, ns, hotColl, present)
+		//
+		// Asked inside the delete's transaction, which sees its own deletes
+		// and nothing committed after it began. Asked after the commit, a
+		// copy-up that put one of the deleted documents back in between was
+		// counted as a document the delete left, and that document's
+		// announcement was taken back although the delete it answers for had
+		// landed. The feeder then read the eviction as the application's
+		// delete and tombstoned the archive's copy, and the copy-up's insert
+		// was repaired with a delete that reached a change stream consumer as
+		// an order cancelled that nobody cancelled. Measured on the Docker test
+		// box on 2026-12-01: "announced=200 deleted=199 changed_since=2", the
+		// feeder's "deletes not announced by the evictor count=1" 20ms later,
+		// and the consumer's phantom 200ms after that.
+		if !inTxn {
+			left = e.stillHeld(ctx, ns, hotColl, present)
+		}
 		if len(left) > 0 {
 			if werr := e.withdraw(ctx, left); werr != nil {
 				e.log.Warn("could not withdraw announcements for documents not evicted",
@@ -1283,26 +1317,31 @@ func (e *Evictor) announce(ctx context.Context, docs []candidate) error {
 // flush. A chunk of large documents refused whole on every sweep would
 // otherwise stop eviction there; every half is still in the step's session,
 // so its deletes still spend the step's announcements.
-func deleteInSession(ctx context.Context, sess *mongo.Session, coll *mongo.Collection, models []mongo.WriteModel) (*mongo.BulkWriteResult, error) {
+func deleteInSession(ctx context.Context, sess *mongo.Session, coll *mongo.Collection, models []mongo.WriteModel,
+	docs []candidate, held func(context.Context, []candidate) []candidate) (*mongo.BulkWriteResult, []candidate, error) {
 	var res *mongo.BulkWriteResult
+	var left []candidate
 	_, err := sess.WithTransaction(ctx, func(sc context.Context) (any, error) {
 		r, berr := coll.BulkWrite(sc, models, options.BulkWrite().SetOrdered(false))
-		res = r
+		res, left = r, nil
+		if berr == nil && r != nil && int(r.DeletedCount) < len(models) {
+			left = held(sc, docs)
+		}
 		return nil, berr
 	})
 	if err == nil || len(models) < 2 || !strings.Contains(err.Error(), "TransactionTooLargeForCache") {
-		return res, err
+		return res, left, err
 	}
 	half := len(models) / 2
-	a, err := deleteInSession(ctx, sess, coll, models[:half])
+	a, la, err := deleteInSession(ctx, sess, coll, models[:half], docs[:half], held)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	b, err := deleteInSession(ctx, sess, coll, models[half:])
+	b, lb, err := deleteInSession(ctx, sess, coll, models[half:], docs[half:], held)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &mongo.BulkWriteResult{DeletedCount: a.DeletedCount + b.DeletedCount}, nil
+	return &mongo.BulkWriteResult{DeletedCount: a.DeletedCount + b.DeletedCount}, append(la, lb...), nil
 }
 
 // endSession ends the step's session, which every candidate of it shares.
