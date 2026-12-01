@@ -2,6 +2,7 @@ package feeder
 
 import (
 	"context"
+	"errors"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -39,7 +40,8 @@ type streamItem struct {
 // fails, closing done. Each getMore runs under wait, which bound cancels when
 // the member it went to was replaced; that ends the stream with
 // primarywatch.ErrReplaced rather than a cancellation, which the feeder would
-// read as being told to stop.
+// read as being told to stop. The same for any other cause wait is cancelled
+// with: primarywatch.ErrStalled, and the feeder's own errBackToSecondary.
 func readStream(ctx, wait context.Context, bound *primarywatch.Reader, stream *mongo.ChangeStream, out chan<- []streamItem, done chan<- struct{}) {
 	defer close(done)
 	send := func(b []streamItem) bool {
@@ -73,8 +75,12 @@ func readStream(ctx, wait context.Context, bound *primarywatch.Reader, stream *m
 			return
 		}
 		item := streamItem{token: append(bson.Raw(nil), stream.ResumeToken()...), err: stream.Err()}
-		if bound.Replaced() {
-			item.err = primarywatch.ErrReplaced
+		// Given up by the bound or by the feeder rather than ended by the
+		// stream: the cause says which, and the feeder reopens on it.
+		if wait.Err() != nil {
+			if c := context.Cause(wait); c != nil && !errors.Is(c, context.Canceled) {
+				item.err = c
+			}
 		}
 		if !send(append(batch, item)) {
 			return

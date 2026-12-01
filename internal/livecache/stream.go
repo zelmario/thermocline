@@ -3,6 +3,8 @@ package livecache
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -29,8 +31,18 @@ const maxEventDoc = 4 << 20
 func (c *Cache) WatchPrimary(w *primarywatch.Watch) { c.primary = w }
 
 func (c *Cache) Run(ctx context.Context, hot, stream *mongo.Client, skip func(ns string) bool, log *slog.Logger) {
+	// onPrimaryUntil is when a stream moved to the primary after its
+	// secondary stalled goes back to the secondary. See secondaryStall.
+	var onPrimaryUntil time.Time
 	for ctx.Err() == nil {
-		err := c.follow(ctx, hot, stream, skip, log)
+		from, until := stream, time.Time{}
+		if stream != hot && time.Now().Before(onPrimaryUntil) {
+			from, until = hot, onPrimaryUntil
+		}
+		err := c.follow(ctx, hot, from, from != hot, until, skip, log)
+		if errors.Is(err, primarywatch.ErrStalled) {
+			onPrimaryUntil = time.Now().Add(secondaryRest)
+		}
 		// Whatever was applied before the stream broke is still right, but
 		// what happened while it was down is unknown, so everything goes.
 		c.Reset()
@@ -47,7 +59,27 @@ func (c *Cache) Run(ctx context.Context, hot, stream *mongo.Client, skip func(ns
 	}
 }
 
-func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func(ns string) bool, log *slog.Logger) error {
+const (
+	// secondaryStall is how long a wait on the secondary the stream reads
+	// from may run before it is given up. A getMore returns within its 5ms
+	// await on a member that answers. Nothing replaces a secondary that
+	// hangs, so the primary's bound never fires for one; see
+	// primarywatch.Reader.StallAfter.
+	secondaryStall = 10 * time.Second
+	// secondaryRest is how long the stream reads from the primary after a
+	// secondary stalled, so a member still hung is not chosen again at once:
+	// the driver stops selecting it only when its heartbeat times out.
+	secondaryRest = time.Minute
+)
+
+// errBackToSecondary ends a stream read from the primary after a stall.
+var errBackToSecondary = errors.New("the rest from the stalled secondary is over")
+
+// follow reads the stream until it fails. onSecondary bounds every wait by
+// secondaryStall; a non-zero until ends a stream read from the primary in
+// place of the secondary, so Run reopens it there.
+func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, onSecondary bool, until time.Time,
+	skip func(ns string) bool, log *slog.Logger) error {
 	pipeline := mongo.Pipeline{
 		{{Key: "$match", Value: bson.D{
 			{Key: "operationType", Value: bson.D{{Key: "$in", Value: bson.A{
@@ -75,16 +107,39 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func
 		}}},
 	}
 	opts := options.ChangeStream().SetFullDocument(options.UpdateLookup).SetMaxAwaitTime(5 * time.Millisecond)
-	cs, err := stream.Watch(ctx, pipeline, opts)
+	octx, ocancel := ctx, context.CancelFunc(func() {})
+	if onSecondary {
+		octx, ocancel = context.WithTimeoutCause(ctx, secondaryStall, primarywatch.ErrStalled)
+	}
+	cs, err := stream.Watch(octx, pipeline, opts)
+	ocancel()
 	if err != nil {
+		if onSecondary && errors.Is(context.Cause(octx), primarywatch.ErrStalled) && ctx.Err() == nil {
+			return fmt.Errorf("%w: open change stream: %v", primarywatch.ErrStalled, err)
+		}
 		return err
 	}
-	defer func() { _ = cs.Close(context.WithoutCancel(ctx)) }()
+	defer func() {
+		// Bounded: killCursors goes to the member the cursor is on, which may
+		// be the one that stopped answering.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = cs.Close(cctx)
+		cancel()
+	}()
+	wctx, giveUp := context.WithCancelCause(ctx)
+	defer giveUp(nil)
+	if !until.IsZero() {
+		back := time.AfterFunc(time.Until(until), func() { giveUp(errBackToSecondary) })
+		defer back.Stop()
+	}
 	// Each getMore is bounded by the fast tier's primary, so a stream left on
-	// a member that hangs is given up once the set has replaced it. See
-	// primarywatch.
-	wait, bound := c.primary.NewReader(ctx)
+	// a member that hangs is given up once the set has replaced it, and on a
+	// secondary by the stall bound too. See primarywatch.
+	wait, bound := c.primary.NewReader(wctx)
 	defer bound.Close()
+	if onSecondary {
+		bound.StallAfter(secondaryStall)
+	}
 	fctx, stopFills := context.WithCancel(ctx)
 	fs := newFillState()
 	workers := c.startFills(fctx, hot, fs)
@@ -157,8 +212,10 @@ func (c *Cache) follow(ctx context.Context, hot, stream *mongo.Client, skip func
 			}
 			continue
 		}
-		if bound.Replaced() {
-			return primarywatch.ErrReplaced
+		if ctx.Err() == nil && wait.Err() != nil {
+			if cause := context.Cause(wait); cause != nil && !errors.Is(cause, context.Canceled) {
+				return cause
+			}
 		}
 		if err := cs.Err(); err != nil {
 			return err

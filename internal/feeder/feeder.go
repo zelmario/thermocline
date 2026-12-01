@@ -102,6 +102,9 @@ type Feeder struct {
 	// or a secondary of it. See config.FeederConfig.StreamFrom. Nil reads
 	// through hot.
 	stream *mongo.Client
+	// onPrimaryUntil is when a stream moved to the primary after its
+	// secondary stalled goes back to a secondary. See secondaryRest.
+	onPrimaryUntil time.Time
 
 	// How far this host's clock is ahead of the archive's, as last measured,
 	// and when that was. Published with the position: see clockSkew.
@@ -469,6 +472,34 @@ func (f *Feeder) WithStream(stream *mongo.Client) *Feeder {
 	return f
 }
 
+const (
+	// secondaryStall is how long a wait on the secondary the stream reads
+	// from may run before it is given up. A getMore returns within max_await
+	// on a member that answers; under the shared store run on the Docker
+	// test box the feeder's lag stayed in the tens of milliseconds.
+	secondaryStall = 10 * time.Second
+	// secondaryRest is how long the stream reads from the primary after a
+	// secondary stalled, so a member that is still hung is not chosen again
+	// at once. The driver stops selecting a member it cannot reach on its
+	// own, but only once its heartbeat to that member has timed out.
+	secondaryRest = time.Minute
+)
+
+// errBackToSecondary ends a stream read from the primary after a stall, so it
+// is reopened on a secondary.
+var errBackToSecondary = errors.New("the rest from the stalled secondary is over")
+
+func streamSource(stream *mongo.Client, onSecondary bool) string {
+	switch {
+	case stream == nil:
+		return "primary"
+	case onSecondary:
+		return "secondary"
+	default:
+		return "primary, after a secondary stalled"
+	}
+}
+
 func sessionRegister(hot *mongo.Client) *meta.SessionRegister {
 	if hot == nil {
 		return nil
@@ -678,6 +709,17 @@ func (f *Feeder) Run(ctx context.Context) error {
 						"clear the checkpoint; clearing it on its own makes mirroring start from now and "+
 						"hides the gap instead of closing it")
 			}
+		} else if errors.Is(err, primarywatch.ErrStalled) {
+			// A secondary that stopped answering. Reopened at once on the
+			// primary, which nothing says has stopped, and back on a
+			// secondary after secondaryRest.
+			f.onPrimaryUntil = time.Now().Add(secondaryRest)
+			f.log.Warn("the secondary the change stream was on stopped answering, reading from the primary for a while",
+				"err", err, "for", secondaryRest, "stall_bound", secondaryStall)
+			continue
+		} else if errors.Is(err, errBackToSecondary) {
+			f.log.Info("reading the change stream from a secondary again, as feeder.stream_from asks")
+			continue
 		} else if errors.Is(err, primarywatch.ErrReplaced) {
 			// Reopened at once: the driver already selects the new primary,
 			// and every second waited is a second the archive falls behind.
@@ -866,10 +908,20 @@ func (f *Feeder) runOnce(ctx context.Context) error {
 	}
 
 	watcher := f.hot
-	if f.stream != nil {
+	onSecondary := f.stream != nil && !time.Now().Before(f.onPrimaryUntil)
+	octx, ocancel := ctx, context.CancelFunc(func() {})
+	if onSecondary {
 		watcher = f.stream
+		// Opened under the stall bound too: the driver can still select a
+		// secondary that has stopped answering, and the aggregate that opens
+		// the stream would wait on it like a getMore.
+		octx, ocancel = context.WithTimeoutCause(ctx, secondaryStall, primarywatch.ErrStalled)
 	}
-	stream, err := watcher.Watch(ctx, f.pipeline(), opts)
+	stream, err := watcher.Watch(octx, f.pipeline(), opts)
+	ocancel()
+	if err != nil && onSecondary && errors.Is(context.Cause(octx), primarywatch.ErrStalled) && ctx.Err() == nil {
+		return fmt.Errorf("%w: open change stream: %v", primarywatch.ErrStalled, err)
+	}
 	if err != nil {
 		if (len(token) > 0 || startAt != nil) && checkpoint.ResumePointGone(err) {
 			// The instant the checkpoint marks, so the log says how much is
@@ -898,9 +950,16 @@ func (f *Feeder) runOnce(ctx context.Context) error {
 		}
 		return fmt.Errorf("open change stream: %w", err)
 	}
-	defer func() { _ = stream.Close(context.WithoutCancel(ctx)) }()
+	defer func() {
+		// Bounded: killCursors goes to the member the cursor is on, and a
+		// member that has stopped answering, which is why a stream is given
+		// up, would hold it as long as it stays that way.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = stream.Close(cctx)
+		cancel()
+	}()
 
-	f.log.Info("mirroring", "namespaces", f.namespaceDescription())
+	f.log.Info("mirroring", "namespaces", f.namespaceDescription(), "from", streamSource(f.stream, onSecondary))
 	// Once here as well as on the checkpoint's cadence. That cadence needs an
 	// event, so a restarted feeder left the previous run's report in place and
 	// the router exported its counts as this run's until the first checkpoint:
@@ -913,8 +972,18 @@ func (f *Feeder) runOnce(ctx context.Context) error {
 	// writes the one before. See readStream.
 	items := make(chan []streamItem, 1)
 	rctx, stopReader := context.WithCancel(ctx)
+	wctx, giveUp := context.WithCancelCause(rctx)
+	defer giveUp(nil)
 	// Each getMore is bounded by the primary it went to. See primarywatch.
-	wait, bound := f.primary.NewReader(rctx)
+	wait, bound := f.primary.NewReader(wctx)
+	if onSecondary {
+		bound.StallAfter(secondaryStall)
+	} else if f.stream != nil {
+		// Read from the primary because the secondary stalled: back to the
+		// secondary once the rest is over, which is what stream_from asks for.
+		back := time.AfterFunc(time.Until(f.onPrimaryUntil), func() { giveUp(errBackToSecondary) })
+		defer back.Stop()
+	}
 	readerDone := make(chan struct{})
 	go readStream(rctx, wait, bound, stream, items, readerDone)
 	defer func() { stopReader(); <-readerDone; bound.Close() }()

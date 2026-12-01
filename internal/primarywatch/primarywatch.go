@@ -155,6 +155,46 @@ func (w *Watch) NewReader(ctx context.Context) (context.Context, *Reader) {
 	return rctx, r
 }
 
+// ErrStalled is the cause of a Reader's cancellation by StallAfter.
+var ErrStalled = errStalled{}
+
+type errStalled struct{}
+
+func (errStalled) Error() string {
+	return "the member this was waiting on did not answer within the stall bound, " +
+		"although nothing says it was replaced"
+}
+
+// StallAfter also gives up a wait still running d after it began, whatever
+// the topology says.
+//
+// For a read from a secondary. Nothing replaces a secondary that hangs: the
+// primary is where it was, so the bound above never fires, and a change
+// stream's getMore on it waits for as long as it stays hung. Measured on the
+// Docker test box on 2026-12-01 with feeder.stream_from secondary and that
+// secondary frozen by docker pause for 60 seconds: the feeder mirrored
+// nothing for the whole 60 seconds and its lag read 1m0.1s at the thaw.
+//
+// d must be well above what an answering member takes, the await time of the
+// wait included, because a wait given up is reopened.
+func (r *Reader) StallAfter(d time.Duration) {
+	go func() {
+		tick := time.NewTicker(d / 4)
+		defer tick.Stop()
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if s := r.since.Load(); s != 0 && time.Since(time.Unix(0, s)) > d {
+				r.cancel(ErrStalled)
+				return
+			}
+		}
+	}()
+}
+
 // Begin marks a wait on the server as started.
 func (r *Reader) Begin() { r.since.Store(time.Now().UnixNano()) }
 

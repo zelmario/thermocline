@@ -91,3 +91,34 @@ func TestAStoppedReadIsNotReplaced(t *testing.T) {
 	}
 	none.OnElected(func(string, string) {})
 }
+
+// A secondary that hangs replaces nothing, so only the stall bound can end a
+// wait on it; a wait that finishes in time, or none at all, is left alone.
+func TestStallAfterGivesUpOnlyALongWait(t *testing.T) {
+	var w *Watch
+	ctx, r := w.NewReader(context.Background())
+	defer r.Close()
+	r.StallAfter(80 * time.Millisecond)
+
+	time.Sleep(200 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatal("no wait was running, and the bound ended the read")
+	}
+	for i := 0; i < 5; i++ {
+		r.Begin()
+		time.Sleep(30 * time.Millisecond)
+		r.End()
+	}
+	if ctx.Err() != nil {
+		t.Fatal("short waits, each well inside the bound, ended the read")
+	}
+	r.Begin()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("a wait past the bound was never given up")
+	}
+	if context.Cause(ctx) != ErrStalled || r.Replaced() {
+		t.Fatalf("given up with cause %v, replaced=%v", context.Cause(ctx), r.Replaced())
+	}
+}
