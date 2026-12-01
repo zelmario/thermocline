@@ -29,6 +29,8 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -128,6 +130,10 @@ type shop struct {
 	// lastEvent is when the consumer last read an event, in Unix nanoseconds,
 	// for the watchdog that dumps the goroutines when it stops. See watchStream.
 	lastEvent atomic.Int64
+	// streamAt is the cluster time the consumer's stream has read up to, as
+	// T<<32|I from its post-batch resume token, taken only when the cursor had
+	// nothing buffered, so everything before it has been applied. See drain.
+	streamAt atomic.Uint64
 
 	// resyncEvery is how often the consumer falls further behind than the
 	// oplog, and what it then does about it, which is what every consumer
@@ -379,7 +385,7 @@ func main() {
 	// Let the consumer catch up before judging it. Events are delivered after
 	// the write returns, so a stream cut off the moment the last worker stops
 	// is short for a reason that is not this system's.
-	time.Sleep(3 * time.Second)
+	s.drain(ctx)
 	close(tailDone)
 	<-tailStopped
 	s.checkStream()
@@ -1396,6 +1402,9 @@ func (s *shop) consume(ctx context.Context, cur *mongo.ChangeStream, done <-chan
 			return true
 		}
 		if !cur.TryNext(ctx) {
+			if err := cur.Err(); err == nil {
+				s.noteStreamAt(cur.ResumeToken())
+			}
 			if err := cur.Err(); err != nil {
 				// Reopened from the stored token, which is what a consumer does
 				// with a stream that fails, and counted and said. Ending the
@@ -1820,4 +1829,57 @@ func (s *shop) watchStream(done, stopped <-chan struct{}) {
 		_ = pprof.Lookup("goroutine").WriteTo(os.Stdout, 2)
 		return
 	}
+}
+
+// noteStreamAt records how far the stream has read, from a resume token whose
+// _data opens with a KeyString timestamp (0x82 and eight bytes). A token this
+// cannot read leaves the position where it was.
+func (s *shop) noteStreamAt(token bson.Raw) {
+	data, ok := token.Lookup("_data").StringValueOK()
+	if !ok || len(data) < 18 {
+		return
+	}
+	raw, err := hex.DecodeString(data[:18])
+	if err != nil || raw[0] != 0x82 {
+		return
+	}
+	at := binary.BigEndian.Uint64(raw[1:9])
+	for {
+		cur := s.streamAt.Load()
+		if at <= cur || s.streamAt.CompareAndSwap(cur, at) {
+			return
+		}
+	}
+}
+
+// drain waits until the consumer's stream has read past where the fast tier
+// was once every application had finished, and at least the three seconds it
+// always waited.
+//
+// A fixed three seconds was the whole drain before. On the Docker test box, a
+// fast tier secondary frozen while the other secondary was syncing from it
+// held the majority commit point for 17 seconds, every change stream on the
+// set waited with it, and a run that ended in that window reported 6 orders
+// placed and 3 cancelled that the stream "never reported", plus 21 missing
+// from the index. The stream delivered them 35 seconds late, which is
+// MongoDB's behaviour and not a loss.
+func (s *shop) drain(ctx context.Context) {
+	began := time.Now()
+	t, ok := s.clusterTime(ctx)
+	if !ok {
+		time.Sleep(3 * time.Second)
+		return
+	}
+	want := uint64(t.T)<<32 | uint64(t.I)
+	deadline := began.Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		if s.streamAt.Load() > want && time.Since(began) >= 3*time.Second {
+			fmt.Printf("  consumer: caught up %s after the last write\n",
+				time.Since(began).Round(100*time.Millisecond))
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fmt.Printf("  consumer: its stream never passed cluster time %d.%d in %s; judging it anyway\n",
+		t.T, t.I, time.Since(began).Round(time.Second))
 }
