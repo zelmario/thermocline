@@ -63,15 +63,23 @@ func (s *shop) resync(ctx context.Context) (bson.Timestamp, bool) {
 	// by the stream: it happened in the stretch it fell behind by, and the scan
 	// stands in for it. Taken after the time above, so a write that starts
 	// later is after it and arrives the ordinary way.
+	//
+	// Recorded as covered only once the scan has read everything. Recorded
+	// before it, a scan the router refused left them covered by nothing: the
+	// check of what the stream delivered then excused events the stream may
+	// never have carried, and the index stayed as it was. Seen on the Docker
+	// test box on 2026-12-01, "the scan was refused" while mirroring was held
+	// up by a frozen primary.
+	var coverIns, coverDel []any
 	s.wrote.Range(func(k, _ any) bool {
 		if _, ok := s.seenInsert.Load(k); !ok {
-			s.coveredIns.Store(k, true)
+			coverIns = append(coverIns, k)
 		}
 		return true
 	})
 	s.removed.Range(func(k, _ any) bool {
 		if _, ok := s.seenDelete.Load(k); !ok {
-			s.coveredDel.Store(k, true)
+			coverDel = append(coverDel, k)
 		}
 		return true
 	})
@@ -107,6 +115,12 @@ func (s *shop) resync(ctx context.Context) (bson.Timestamp, bool) {
 		s.violation("a resync's scan of every order returned %d of them twice", dups)
 	}
 	s.scanned.Add(int64(len(fresh)))
+	for _, k := range coverIns {
+		s.coveredIns.Store(k, true)
+	}
+	for _, k := range coverDel {
+		s.coveredDel.Store(k, true)
+	}
 
 	s.idxMu.Lock()
 	s.index = fresh
