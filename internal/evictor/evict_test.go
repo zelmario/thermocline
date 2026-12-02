@@ -951,3 +951,50 @@ func TestASuccessorEndsTheDeleteAKilledEvictorLeftOpen(t *testing.T) {
 		t.Errorf("the announcement of a delete that never happened still stands at %d", have[docID])
 	}
 }
+
+// A chunk that reaches the delete without the step's session is refused, and
+// nothing is deleted. A delete outside that session spends no notice, so the
+// feeder would read it as the application's delete and tombstone the
+// archive's copy, the only one left once the fast tier's is gone.
+func TestDeleteWithoutTheStepsSessionIsRefused(t *testing.T) {
+	hotURI, coldURI := os.Getenv("TC_TEST_HOT"), os.Getenv("TC_TEST_COLD")
+	if hotURI == "" || coldURI == "" {
+		t.Skip("set TC_TEST_HOT and TC_TEST_COLD to two tiers to run the session test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	hot, err := mongo.Connect(options.Client().ApplyURI(hotURI))
+	if err != nil {
+		t.Fatalf("connect hot: %v", err)
+	}
+	t.Cleanup(func() { _ = hot.Disconnect(context.WithoutCancel(ctx)) })
+	cold, err := mongo.Connect(options.Client().ApplyURI(coldURI))
+	if err != nil {
+		t.Fatalf("connect cold: %v", err)
+	}
+	t.Cleanup(func() { _ = cold.Disconnect(context.WithoutCancel(ctx)) })
+
+	const ns = "tc_nosession.docs"
+	hc := hot.Database("tc_nosession").Collection("docs")
+	t.Cleanup(func() { _ = hc.Drop(context.WithoutCancel(ctx)) })
+	_ = hc.Drop(ctx)
+	id := bson.NewObjectID()
+	if _, err := hc.InsertOne(ctx, bson.D{{Key: "_id", Value: id}, {Key: "v", Value: 1}}); err != nil {
+		t.Fatalf("insert hot: %v", err)
+	}
+	doc, err := hc.FindOne(ctx, bson.D{{Key: "_id", Value: id}}).Raw()
+	if err != nil {
+		t.Fatalf("read it back: %v", err)
+	}
+	raw := rawIDValue(t, id)
+	cands := []candidate{{id: raw, docID: meta.DocID(ns, raw), doc: doc}}
+
+	e := &Evictor{hot: hot, cold: cold, cfg: config.EvictorConfig{FeederID: "test"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if _, err := e.removeChunk(ctx, ns, hc, cands); err == nil {
+		t.Error("a chunk with no session was deleted without an error")
+	}
+	if n, err := hc.CountDocuments(ctx, bson.D{{Key: "_id", Value: id}}); err != nil || n != 1 {
+		t.Errorf("the fast tier holds %d of the document (err %v), want 1: deleted outside the step's session", n, err)
+	}
+}

@@ -1032,20 +1032,25 @@ func (e *Evictor) removeChunk(ctx context.Context, ns string, hotColl *mongo.Col
 	// What the delete left, asked inside its transaction when there is one.
 	// See the comment where it is used.
 	var left []candidate
-	inTxn := false
-	if sess := present[0].session; sess != nil {
-		// In a transaction of the step's own session, so the delete events
-		// carry it and the feeder can tell them from an application's delete
-		// of the same document. See meta.EvictionNotice.Accepts.
-		defer endSession(ctx, present)
-		held := func(sc context.Context, docs []candidate) []candidate {
-			return e.stillHeld(sc, ns, hotColl, docs)
-		}
-		res, left, err = deleteInSession(ctx, sess, hotColl, models, present, held)
-		inTxn = true
-	} else {
-		res, err = meta.ParallelBulkWrite(ctx, hotColl, models)
+	// In a transaction of the step's own session, so the delete events carry
+	// it and the feeder can tell them from an application's delete of the
+	// same document. See meta.EvictionNotice.Accepts.
+	//
+	// Never without one. announce opens it for every chunk that reaches
+	// here, and a delete outside it would spend no notice: the feeder reads
+	// it as the application's delete and tombstones the archive's copy, the
+	// only one left. Refused instead, and the step's announcements taken back,
+	// since nothing of it was removed.
+	sess := present[0].session
+	if sess == nil {
+		e.withdrawUndeleted(ctx, ns, present)
+		return 0, fmt.Errorf("delete from fast tier %s: the step has no session to delete in, nothing evicted", ns)
 	}
+	defer endSession(ctx, present)
+	held := func(sc context.Context, docs []candidate) []candidate {
+		return e.stillHeld(sc, ns, hotColl, docs)
+	}
+	res, left, err = deleteInSession(ctx, sess, hotColl, models, present, held)
 	if err != nil {
 		return 0, fmt.Errorf("delete from fast tier %s: %w", ns, err)
 	}
@@ -1089,9 +1094,6 @@ func (e *Evictor) removeChunk(ctx context.Context, ns string, hotColl *mongo.Col
 		// box on 2026-12-01: "announced=200 deleted=199 changed_since=2", the
 		// feeder's "deletes not announced by the evictor count=1" 20ms later,
 		// and the consumer's phantom 200ms after that.
-		if !inTxn {
-			left = e.stillHeld(ctx, ns, hotColl, present)
-		}
 		if len(left) > 0 {
 			if werr := e.withdraw(ctx, left); werr != nil {
 				e.log.Warn("could not withdraw announcements for documents not evicted",
