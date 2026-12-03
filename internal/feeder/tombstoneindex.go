@@ -45,7 +45,7 @@ func (f *Feeder) indexTombstones(ctx context.Context, ns string) {
 		c := f.cold.Database(db).Collection(coll)
 		// An existing index of this name answers at once, so a restart costs
 		// one round trip per namespace.
-		if _, err := c.Indexes().CreateOne(ctx, meta.TombstoneIndexModel()); err != nil {
+		if _, err := meta.CreateIndex(ctx, c.Indexes(), meta.TombstoneIndexModel()); err != nil {
 			if ctx.Err() == nil {
 				f.log.Warn("could not build the index that counts deleted copies on the archive",
 					"ns", ns, "index", meta.TombstoneIndex, "err", err,

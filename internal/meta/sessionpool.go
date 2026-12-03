@@ -115,10 +115,33 @@ func StartOwnSession(ctx context.Context, hot *mongo.Client, kind string, wc *wr
 		s.EndSession(context.WithoutCancel(ctx))
 		return nil, "", err
 	}
-	// Idempotent, and the warmer, which runs it too, warns when it fails. A
-	// register that does not expire costs one small row per session.
-	_ = EnsureSessionIndexes(ctx, hot)
+	ensureSessionIndexesOnce(ctx, hot)
 	return &OwnSession{S: s, uid: uid, at: time.Now()}, uid, nil
+}
+
+// sessionIndexes is 1 while the register's expiry index is being built or
+// has been, so it is asked for once per process rather than once per session.
+var sessionIndexes atomic.Int32
+
+// ensureSessionIndexesOnce builds the register's expiry index on its own time,
+// never on the caller's.
+//
+// The caller is a client's write: a copy-up opens its session on the request
+// that needed it. An index build waits on the set's members, and a client's
+// insert must not, so the build is not awaited, it is bounded, and a failure
+// leaves the next session to ask again. A register that does not expire costs
+// one small row per session until then.
+func ensureSessionIndexesOnce(ctx context.Context, hot *mongo.Client) {
+	if !sessionIndexes.CompareAndSwap(0, 1) {
+		return
+	}
+	go func() {
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := EnsureSessionIndexes(bctx, hot); err != nil {
+			sessionIndexes.Store(0)
+		}
+	}()
 }
 
 // SessionPool lends registered sessions to writers that run concurrently, as

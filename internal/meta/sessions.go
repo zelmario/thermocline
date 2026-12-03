@@ -165,7 +165,7 @@ func EndDeadSessions(ctx context.Context, hot *mongo.Client) (int, error) {
 
 // EnsureSessionIndexes keeps the register expiring.
 func EnsureSessionIndexes(ctx context.Context, hot *mongo.Client) error {
-	_, err := hot.Database(DB).Collection(Sessions).Indexes().CreateOne(ctx, mongo.IndexModel{
+	_, err := CreateIndex(ctx, hot.Database(DB).Collection(Sessions).Indexes(), mongo.IndexModel{
 		Keys:    bson.D{{Key: "expiresAt", Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(0).SetName("tc_sessions_expiry"),
 	})

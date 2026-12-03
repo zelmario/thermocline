@@ -514,8 +514,7 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	// lag, and the config refuses a max_feeder_lag that reaches this far. See
 	// meta.NoticeTTL, which is where the two are tied together.
 	ttl := int32(meta.NoticeTTL.Seconds())
-	_, err := f.cold.Database(meta.DB).Collection(meta.Evicting).Indexes().
-		CreateOne(ctx, mongo.IndexModel{
+	_, err := meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Evicting).Indexes(), mongo.IndexModel{
 			Keys:    bson.D{{Key: "at", Value: 1}},
 			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_notice_ttl"),
 		})
@@ -527,8 +526,7 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	f.ensureEvictedTTL(ctx)
 
 	// Warming notices expire the same way, for the same reason.
-	_, err = f.cold.Database(meta.DB).Collection(meta.Warming).Indexes().
-		CreateOne(ctx, mongo.IndexModel{
+	_, err = meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Warming).Indexes(), mongo.IndexModel{
 			Keys:    bson.D{{Key: "at", Value: 1}},
 			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_warm_ttl"),
 		})
@@ -540,8 +538,7 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	// client's change stream is judged against. The same hour, because it
 	// answers the same question for the same late reader: a consumer resuming
 	// from a stored token needs the row to still be there. See meta.OwnDDL.
-	_, err = f.cold.Database(meta.DB).Collection(meta.OwnDDL).Indexes().
-		CreateOne(ctx, mongo.IndexModel{
+	_, err = meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.OwnDDL).Indexes(), mongo.IndexModel{
 			Keys:    bson.D{{Key: "at", Value: 1}},
 			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_ownddl_ttl"),
 		})
@@ -577,8 +574,7 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 				"old index is gone, and are removed by hand or by the next start")
 	}
 
-	if _, err := f.cold.Database(meta.DB).Collection(meta.Residency).Indexes().
-		CreateOne(ctx, mongo.IndexModel{
+	if _, err := meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Residency).Indexes(), mongo.IndexModel{
 			Keys:    bson.D{{Key: "expiresAt", Value: 1}},
 			Options: options.Index().SetExpireAfterSeconds(0).SetName("tc_residency_expiry"),
 		}); err != nil {
@@ -1547,7 +1543,7 @@ func (f *Feeder) ensureEvictedTTL(ctx context.Context) {
 		Options: options.Index().SetExpireAfterSeconds(secs).SetName("tc_evicted_ttl"),
 	}
 	// The lookup's index. Multikey over each row's evictions.
-	if _, err := idx.CreateOne(ctx, mongo.IndexModel{
+	if _, err := meta.CreateIndex(ctx, idx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "e.d", Value: 1}},
 		Options: options.Index().SetName("tc_evicted_doc"),
 	}); err != nil {
@@ -1555,11 +1551,11 @@ func (f *Feeder) ensureEvictedTTL(ctx context.Context) {
 			"err", err,
 			"note", "a replay reads the whole record for every batch of deletes until this succeeds")
 	}
-	_, err := idx.CreateOne(ctx, model)
+	_, err := meta.CreateIndex(ctx, idx, model)
 	if err != nil && optionsConflict(err) {
 		// A retention that changed value since the last start.
 		if derr := idx.DropOne(ctx, "tc_evicted_ttl"); derr == nil {
-			_, err = idx.CreateOne(ctx, model)
+			_, err = meta.CreateIndex(ctx, idx, model)
 		} else {
 			err = derr
 		}

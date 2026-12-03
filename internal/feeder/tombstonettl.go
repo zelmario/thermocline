@@ -80,7 +80,7 @@ func (f *Feeder) settleTombstoneTTL(ctx context.Context, ns string) {
 		Keys:    bson.D{{Key: meta.TombstoneField, Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(secs).SetName(tombstoneTTLIndex),
 	}
-	_, err := idx.CreateOne(ctx, model)
+	_, err := meta.CreateIndex(ctx, idx, model)
 	if err == nil {
 		f.log.Info("deleted documents expire from the archive",
 			"ns", ns, "after", f.cfg.TombstoneRetention.String())
@@ -98,7 +98,7 @@ func (f *Feeder) settleTombstoneTTL(ctx context.Context, ns string) {
 		f.log.Warn("could not replace the tombstone expiry index", "ns", ns, "err", err)
 		return
 	}
-	if _, err := idx.CreateOne(ctx, model); err != nil {
+	if _, err := meta.CreateIndex(ctx, idx, model); err != nil {
 		f.log.Warn("could not recreate the tombstone expiry index", "ns", ns, "err", err)
 		return
 	}
