@@ -1,0 +1,37 @@
+[
+  {
+    "database": "plgmbench",
+    "collection": "orders",
+    "sequence": { "field": "_id", "dateField": "created_at", "dateWindowSeconds": 94608000 },
+    "fields": {
+      "_id":        { "type": "long" },
+      "created_at": { "type": "date" },
+      "status":     { "type": "string", "provider": "word" },
+      "total":      { "type": "double", "min": 1, "max": 2000 },
+      "customer": {
+        "type": "object",
+        "fields": {
+          "first_name": { "type": "string", "provider": "first_name" },
+          "last_name":  { "type": "string", "provider": "last_name" },
+          "email":      { "type": "string", "provider": "email" },
+          "city":       { "type": "string", "provider": "city" },
+          "country":    { "type": "string", "provider": "country" }
+        }
+      },
+      "items": {
+        "type": "array", "arraySize": 4,
+        "items": {
+          "type": "object",
+          "fields": {
+            "sku":   { "type": "string", "provider": "uuid" },
+            "name":  { "type": "string", "provider": "sentence", "maxLength": 4 },
+            "qty":   { "type": "int", "min": 1, "max": 5 },
+            "price": { "type": "double", "min": 1, "max": 500 }
+          }
+        }
+      },
+      "notes": { "type": "string", "provider": "sentence", "maxLength": 80 }
+    },
+    "indexes": [ { "keys": { "created_at": 1 } }, { "keys": { "created_at": 1, "_id": 1 } } ]
+  }
+]

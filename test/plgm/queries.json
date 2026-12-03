@@ -1,0 +1,6 @@
+[
+  { "collection": "orders", "operation": "insert", "filter": {} },
+  { "collection": "orders", "operation": "find", "filter": { "_id": "<long>" }, "limit": 1 },
+  { "collection": "orders", "operation": "updateOne", "filter": { "_id": "<long>" },
+    "update": { "$set": { "status": "<string>" } } }
+]
