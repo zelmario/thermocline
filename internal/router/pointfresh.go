@@ -271,8 +271,6 @@ func (r *Router) noDeletePendingIn(ctx context.Context, ns string, id bson.RawVa
 	if !r.windowCheckable(ctx, from, until) {
 		return false
 	}
-	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	// Only a delete matters here, at the top level or inside an applyOps:
 	// see the top of this file. An applyOps of inserts and updates, which is
 	// what an insertMany is on 8.0, cannot hide one.
@@ -284,12 +282,12 @@ func (r *Router) noDeletePendingIn(ctx context.Context, ns string, id bson.RawVa
 			FirstBatch []bson.Raw `bson:"firstBatch"`
 		} `bson:"cursor"`
 	}
-	err := r.hot.Database("local").RunCommand(cctx, bson.D{
+	err := r.oplogFind(ctx, bson.D{
 		{Key: "find", Value: "oplog.rs"},
 		{Key: "filter", Value: filter},
 		{Key: "projection", Value: bson.D{{Key: "ts", Value: 1}}},
 		{Key: "limit", Value: int32(1)},
 		{Key: "readConcern", Value: bson.D{{Key: "level", Value: "local"}, {Key: "afterClusterTime", Value: until}}},
-	}, options.RunCmd().SetReadPreference(readpref.Primary())).Decode(&out)
+	}, 100*time.Millisecond, &out)
 	return err == nil && len(out.Cursor.FirstBatch) == 0
 }

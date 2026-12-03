@@ -7,7 +7,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
 	"github.com/zelmario/thermocline/internal/checkpoint"
 	"github.com/zelmario/thermocline/internal/wire"
@@ -452,8 +451,6 @@ func (r *Router) archivedMatchUnwaited(ctx context.Context, ns string, filter, s
 // how: "i", "u" or "d" by _id, and "c" under every key when a command (a
 // transaction's applyOps, DDL) ran, since it could hide any of them.
 func (r *Router) oplogTouchedBy(ctx context.Context, ns string, from, until bson.Timestamp, ids []bson.RawValue) (map[string]string, error) {
-	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	arr := make(bson.A, len(ids))
 	for i, id := range ids {
 		arr[i] = id
@@ -467,13 +464,13 @@ func (r *Router) oplogTouchedBy(ctx context.Context, ns string, from, until bson
 			FirstBatch []bson.Raw `bson:"firstBatch"`
 		} `bson:"cursor"`
 	}
-	err := r.hot.Database("local").RunCommand(cctx, bson.D{
+	err := r.oplogFind(ctx, bson.D{
 		{Key: "find", Value: "oplog.rs"},
 		{Key: "filter", Value: filter},
 		{Key: "projection", Value: bson.D{{Key: "op", Value: 1}, {Key: "o._id", Value: 1}, {Key: "o2._id", Value: 1}}},
 		{Key: "batchSize", Value: int32(1000)},
 		{Key: "readConcern", Value: bson.D{{Key: "level", Value: "local"}, {Key: "afterClusterTime", Value: until}}},
-	}, options.RunCmd().SetReadPreference(readpref.Primary())).Decode(&out)
+	}, 100*time.Millisecond, &out)
 	if err != nil {
 		return nil, err
 	}

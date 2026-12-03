@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
 	"github.com/zelmario/thermocline/internal/checkpoint"
 	"github.com/zelmario/thermocline/internal/livecache"
@@ -460,8 +458,6 @@ func (r *Router) oplogTouched(ctx context.Context, ns string, from, until bson.T
 	} else {
 		r.Stats.OplogChecksQueried.Add(1)
 	}
-	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	direct, inner := touchesIDs(ns, ids, false)
 	if anyDelete {
 		del := bson.D{{Key: "ns", Value: ns}, {Key: "op", Value: "d"}}
@@ -474,13 +470,13 @@ func (r *Router) oplogTouched(ctx context.Context, ns string, from, until bson.T
 			FirstBatch []bson.Raw `bson:"firstBatch"`
 		} `bson:"cursor"`
 	}
-	err := r.hot.Database("local").RunCommand(cctx, bson.D{
+	err := r.oplogFind(ctx, bson.D{
 		{Key: "find", Value: "oplog.rs"},
 		{Key: "filter", Value: filter},
 		{Key: "projection", Value: bson.D{{Key: "ts", Value: 1}}},
 		{Key: "limit", Value: int32(1)},
 		{Key: "readConcern", Value: bson.D{{Key: "level", Value: "local"}, {Key: "afterClusterTime", Value: until}}},
-	}, options.RunCmd().SetReadPreference(readpref.Primary())).Decode(&out)
+	}, 100*time.Millisecond, &out)
 	if err != nil {
 		return false, err
 	}
@@ -601,8 +597,6 @@ const tailMaxEntries = 1000
 // needs no _id, so it runs while the archive is being read. See
 // startTailCheck.
 func (r *Router) tailTouched(ctx context.Context, ns string, from, until bson.Timestamp) tailTouch {
-	cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
 	op := bson.D{{Key: "$in", Value: bson.A{"u", "d"}}}
 	filter := oplogWindow(ns, from,
 		bson.A{bson.D{{Key: "ns", Value: ns}, {Key: "op", Value: op}}},
@@ -612,7 +606,7 @@ func (r *Router) tailTouched(ctx context.Context, ns string, from, until bson.Ti
 			FirstBatch []bson.Raw `bson:"firstBatch"`
 		} `bson:"cursor"`
 	}
-	err := r.hot.Database("local").RunCommand(cctx, bson.D{
+	err := r.oplogFind(ctx, bson.D{
 		{Key: "find", Value: "oplog.rs"},
 		{Key: "filter", Value: filter},
 		{Key: "projection", Value: bson.D{{Key: "op", Value: 1}, {Key: "o._id", Value: 1}, {Key: "o2._id", Value: 1}}},
@@ -620,7 +614,7 @@ func (r *Router) tailTouched(ctx context.Context, ns string, from, until bson.Ti
 		{Key: "batchSize", Value: int32(tailMaxEntries + 1)},
 		{Key: "singleBatch", Value: true},
 		{Key: "readConcern", Value: bson.D{{Key: "level", Value: "local"}, {Key: "afterClusterTime", Value: until}}},
-	}, options.RunCmd().SetReadPreference(readpref.Primary())).Decode(&out)
+	}, 100*time.Millisecond, &out)
 	if err != nil || len(out.Cursor.FirstBatch) > tailMaxEntries {
 		return tailTouch{}
 	}
