@@ -78,8 +78,11 @@ resource "hcloud_server" "db" {
   # told not to, and each one counts against the project's Primary IP limit:
   # seven servers took fourteen, and an apply with ten free stopped at five.
   # Nothing here uses IPv6.
+  #
+  # A node in private_only gives its IPv4 back once it has installed, for an
+  # account whose limit is one short; it is reached through the app node.
   public_net {
-    ipv4_enabled = true
+    ipv4_enabled = !contains(var.private_only, each.key)
     ipv6_enabled = false
   }
 

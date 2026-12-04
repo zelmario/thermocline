@@ -96,8 +96,12 @@ write_files:
       fi
       # --force-confold: /etc/mongod.conf above is written before the package
       # lands, and dpkg otherwise stops to ask which one to keep.
+      # From 8.0.34 the tools are packaged apart, versioned 100.x, so the
+      # server's version names none of them: the newest is taken then.
+      TOOLS=percona-server-mongodb-tools
+      apt-cache madison $TOOLS | awk -v p="$PKG" '$3 == p {f = 1} END {exit !f}' && TOOLS="$TOOLS=$PKG"
       apt-get install -y -q -o Dpkg::Options::=--force-confold "percona-server-mongodb=$PKG" "percona-server-mongodb-server=$PKG" \
-        "percona-server-mongodb-mongos=$PKG" "percona-server-mongodb-tools=$PKG" percona-mongodb-mongosh
+        "percona-server-mongodb-mongos=$PKG" "$TOOLS" percona-mongodb-mongosh
       apt-mark hold percona-server-mongodb percona-server-mongodb-server percona-server-mongodb-mongos percona-server-mongodb-tools
       mkdir -p /var/log/mongo
       chown mongod:mongod /etc/mongod.key /var/log/mongo

@@ -60,7 +60,7 @@ variable "image" {
 variable "psmdb_version" {
   description = "Percona Server for MongoDB package version, the same on both tiers. Every daemon refuses a pair on different releases."
   type        = string
-  default     = "8.0.26-11"
+  default     = "8.0.38-16"
 }
 
 variable "admin_cidr" {
@@ -76,4 +76,19 @@ variable "ssh_public_key_file" {
 variable "name_prefix" {
   type    = string
   default = "tc"
+}
+
+variable "private_only" {
+  description = <<-EOF
+    Database nodes to take the public IPv4 from, after cloud-init has installed
+    them: a project limited to six Primary IPs cannot hold seven servers that
+    each have one. Such a node is reached over the private network through the
+    app node (ProxyJump), and keeps no route to the internet. Taking the
+    address powers the server off without a clean shutdown: run sync on it
+    first. On 2026-12-04 hot3 lost the install's last writes that way, and
+    /etc/default/mongod came back as zeros, so mongod started without its
+    config.
+  EOF
+  type        = list(string)
+  default     = []
 }

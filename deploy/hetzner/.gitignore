@@ -6,3 +6,4 @@ terraform.tfvars
 .known_hosts*
 .cline.yaml
 *.plan
+.ssh_config
