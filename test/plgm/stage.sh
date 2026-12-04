@@ -1,0 +1,118 @@
+#!/bin/bash
+# Drives test/plgm/app.sh on the Hetzner staging app node, from this machine.
+#
+#   test/plgm/stage.sh setup                    plgm from the Docker box, sysstat, the rig
+#   RECORDS=40000000 test/plgm/stage.sh load    once: seed and date the archive
+#   MODE=alone test/plgm/stage.sh run           a worker ladder against rsCold
+#   MODE=warm test/plgm/stage.sh run            fill the fast tier with the last AGE
+#   MODE=tc KEEPHOT=1 test/plgm/stage.sh run    a ladder through Thermocline on that
+#   test/plgm/stage.sh fetch DIR                copy every result here
+#
+# A run records vmstat and iostat every 5s on every node, and pidstat for cline
+# and plgm on the app node, so a result says which machine ran out first.
+# COLDSTART=1 (the default) restarts all six mongod and drops the page cache
+# before an alone or tc run, so neither arm starts on pages the other warmed.
+#
+# plgm comes from the Docker box (BOX), built there from the v7.4.0 tag.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+H=deploy/hetzner
+BOX=${BOX:-$(cat .box 2>/dev/null)}
+: "${BOX:?set BOX to the Docker test box as user@host, or write it to .box}"
+IPS=$(cd $H && bash tf.sh output -json public_ips)
+HDIR=$PWD/$H PUB=$IPS PRIV=$(cd $H && bash tf.sh output -json private_ips)
+. $H/nodes.sh
+APP=$(ip app)
+[ -n "$APP" ] && [ "$APP" != null ] || { echo "no app node in the terraform state" >&2; exit 2; }
+DBS=$(echo "$IPS" | jq -r 'keys[] | select(test("^(hot|cold)[0-9]$"))')
+ENV="RECORDS=${RECORDS:-40000000} SECS=${SECS:-180} DIST=${DIST:-latest} AGE=${AGE:-30d} LIVE=${LIVE:-true}"
+ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP}"
+
+ship() {
+  tar -cz -C test/plgm app.sh orders.json queries.json | $SSH root@"$APP" "mkdir -p /root/plgm-rig /root/plgm-out && tar -xz -C /root/plgm-rig"
+}
+
+# detach LABEL MODE: app.sh started on the app node outside this ssh session,
+# then waited on; progress lines are echoed here as they appear.
+detach() {
+  local l=$1 mode=$2 seen rc n
+  seen=$($SSH root@"$APP" "touch /root/plgm-out/progress.out; wc -l < /root/plgm-out/progress.out") || return 2
+  $SSH root@"$APP" "rm -f /root/plgm-out/$l.rc; cd /root/plgm-rig && setsid nohup bash -c \"MODE=$mode $ENV bash app.sh > /root/plgm-out/$l.console 2>&1; echo \\\$? > /root/plgm-out/$l.rc\" > /dev/null 2>&1 < /dev/null &" || return 2
+  while :; do
+    sleep 30
+    n=$($SSH root@"$APP" "wc -l < /root/plgm-out/progress.out" 2>/dev/null) || continue
+    if [ "${n:-0}" -gt "$seen" ]; then
+      $SSH root@"$APP" "sed -n '$((seen + 1)),${n}p' /root/plgm-out/progress.out" 2>/dev/null && seen=$n
+    fi
+    rc=$($SSH root@"$APP" "cat /root/plgm-out/$l.rc 2>/dev/null") || continue
+    if [ -n "$rc" ]; then
+      $SSH root@"$APP" "tail -n +$((seen + 1)) /root/plgm-out/progress.out" 2>/dev/null
+      [ "$rc" = 0 ] || $SSH root@"$APP" "tail -5 /root/plgm-out/$l.console" 2>/dev/null
+      return "$rc"
+    fi
+  done
+}
+
+coldstart() {
+  local n b
+  # A restart throws away an index build in progress and mongod starts it again
+  # from the first document. On 2026-12-04 the feeder's tombstone index on 40M
+  # archived orders was still building through a whole tc ladder, then was
+  # restarted by the next coldstart: both measured a busy archive.
+  b=$($SSH root@"$APP" "for s in hot cold; do u=\$(awk -v s=\$s: '\$1==s{f=1;next} f&&\$1==\"uri:\"{gsub(/\"/,\"\",\$2);print \$2;exit}' /etc/thermocline/cline.yaml);
+    mongosh \"\$u\" --quiet --eval 'print(db.getSiblingDB(\"admin\").aggregate([{\$currentOp: {allUsers: true}}, {\$match: {\"command.createIndexes\": {\$exists: true}}}]).toArray().length)' 2>/dev/null | tail -1; done" | awk '{s += $1} END {print s + 0}')
+  [ "$b" = 0 ] || { echo "coldstart: $b index builds in progress; wait for them, a restart starts them over" >&2; return 2; }
+  for n in $DBS; do
+    $SSH root@"$(ip "$n")" "systemctl stop mongod && sync && echo 3 > /proc/sys/vm/drop_caches && systemctl start mongod" &
+  done
+  wait
+  for _ in $(seq 60); do
+    $SSH root@"$APP" "for s in hot cold; do u=\$(awk -v s=\$s: '\$1==s{f=1;next} f&&\$1==\"uri:\"{gsub(/\"/,\"\",\$2);print \$2;exit}' /etc/thermocline/cline.yaml);
+      mongosh \"\$u\" --quiet --eval 'const s=rs.status(); print(s.members.every(m => [\"PRIMARY\",\"SECONDARY\"].includes(m.stateStr)) && s.members.some(m => m.stateStr===\"PRIMARY\"))' 2>/dev/null | tail -1; done" 2>/dev/null |
+      grep -c true | grep -q 2 && { echo "coldstart: both sets up with cold caches"; return 0; }
+    sleep 5
+  done
+  echo "coldstart: the sets did not come back in 5 minutes" >&2
+  return 2
+}
+
+case "${1:-}" in
+setup)
+  for n in app $DBS; do
+    $SSH root@"$(ip "$n")" "command -v iostat >/dev/null || timeout 300 apt-get install -y -q sysstat >/dev/null; command -v iostat pidstat | wc -l" |
+      grep -q 2 || { echo "setup: no sysstat on $n" >&2; exit 2; }
+  done
+  ssh "$BOX" 'cat ~/plgm/plgm' | $SSH root@"$APP" "cat > /root/plgm && chmod +x /root/plgm && /root/plgm --version 2>&1 | head -1" || exit 2
+  ship && echo "setup: done on $APP"
+  ;;
+load)
+  ship
+  detach load load
+  ;;
+run)
+  ship
+  M=${MODE:-alone}
+  L=$M${KEEPHOT:+-hot}${TAG:+-$TAG}
+  if [ "${COLDSTART:-1}" = 1 ] && [ "$M" != warm ]; then coldstart || exit 2; fi
+  for n in app $DBS; do
+    $SSH root@"$(ip "$n")" "mkdir -p /root/mon && cd /root/mon && pkill -x vmstat; pkill -x iostat; pkill -x pidstat;
+      setsid nohup vmstat -t 5 > $L-$n.vmstat 2>&1 < /dev/null & setsid nohup iostat -xmt 5 > $L-$n.iostat 2>&1 < /dev/null &
+      if [ $n = app ]; then setsid nohup pidstat -u -r -h -C 'cline|plgm' 5 > $L-$n.pidstat 2>&1 < /dev/null & fi
+      true" || echo "run: no monitoring on $n" >&2
+  done
+  detach "$L" "$M"
+  rc=$?
+  for n in $DBS app; do
+    $SSH root@"$(ip "$n")" "pkill -x vmstat; pkill -x iostat; pkill -x pidstat; tar -cz -C /root/mon ." 2>/dev/null |
+      $SSH root@"$APP" "mkdir -p /root/plgm-out/mon && tar -xz -C /root/plgm-out/mon" 2>/dev/null
+  done
+  exit $rc
+  ;;
+fetch)
+  D=${2:?fetch needs a directory}
+  mkdir -p "$D" && $SSH root@"$APP" "tar -cz -C /root plgm-out" | tar -xz -C "$D" && echo "fetch: $D/plgm-out"
+  ;;
+*)
+  sed -n 2,16p "$0"; exit 2
+  ;;
+esac
