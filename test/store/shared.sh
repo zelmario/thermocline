@@ -18,6 +18,11 @@
 # down what it is about to do in shopC.store_ledger, so its stream consumer can
 # tell the other application's orders from phantoms.
 NODE=${NODE:-thermocline-zelmar-node0}
+# The members' addresses, from the network node0 is on: a restart of the box's
+# Docker daemon can move the containers to another subnet, and an address
+# written here or in the yaml then reaches nothing ("ReplicaSetNoPrimary", all
+# Unknown). The yaml keeps 172.24.0 and is rewritten on its way into the node.
+NET=${NET:-$(docker exec "$NODE" hostname -I | awk '{print $1}' | cut -d. -f1-3)}
 ORDERS=${ORDERS:-8000}
 ROUNDS=${ROUNDS:-300}
 FOR=${FOR:-}
@@ -30,15 +35,15 @@ CONC=${CONC:-6}
 RESYNC_EVERY=${RESYNC_EVERY:-45s}
 CFG=/root/shared.yaml
 CFG2=/root/shared2.yaml
-HOT='mongodb://dba:secret@172.24.0.5:27017,172.24.0.6:27017,172.24.0.7:27017/?replicaSet=rsHot&authSource=admin'
-COLD='mongodb://dba:secret@172.24.0.2:27017,172.24.0.3:27017,172.24.0.4:27017/?replicaSet=rsCold&authSource=admin'
+HOT="mongodb://dba:secret@$NET.5:27017,$NET.6:27017,$NET.7:27017/?replicaSet=rsHot&authSource=admin"
+COLD="mongodb://dba:secret@$NET.2:27017,$NET.3:27017,$NET.4:27017/?replicaSet=rsCold&authSource=admin"
 R1='mongodb://dba:secret@127.0.0.1:27700/?authSource=admin'
 APPB_USER=shopc_app
 APPB_PW=shopcpw
 R2="mongodb://$APPB_USER:$APPB_PW@127.0.0.1:27720/?authSource=admin"
 RESYNC=""
 if [ "$RESYNC_EVERY" != 0 ]; then
-  RESYNC="-resync-every $RESYNC_EVERY -truth-hot 'mongodb://dba:secret@172.24.0.5:27017,172.24.0.6:27017,172.24.0.7:27017/?replicaSet=rsHot&authSource=admin' -truth-cold 'mongodb://dba:secret@172.24.0.2:27017,172.24.0.3:27017,172.24.0.4:27017/?replicaSet=rsCold&authSource=admin'"
+  RESYNC="-resync-every $RESYNC_EVERY -truth-hot 'mongodb://dba:secret@$NET.5:27017,$NET.6:27017,$NET.7:27017/?replicaSet=rsHot&authSource=admin' -truth-cold 'mongodb://dba:secret@$NET.2:27017,$NET.3:27017,$NET.4:27017/?replicaSet=rsCold&authSource=admin'"
 fi
 
 if [ -n "$FOR" ]; then
@@ -58,7 +63,7 @@ ND() { docker exec -d "$NODE" bash -c "$1"; }
 Q() { docker exec "$NODE" mongosh "$1" --quiet --eval "$2" 2>/dev/null | tail -1; }
 
 echo "== installing =="
-docker cp test/store/shared.yaml "$NODE":$CFG >/dev/null
+sed "s/172\.24\.0\./$NET./g" test/store/shared.yaml | docker exec -i "$NODE" sh -c "cat > $CFG"
 # The second router is the first with its ports moved, derived rather than kept
 # as a second file for the reason two.sh gives: a copy drifts, and the drift is
 # silent in exactly the run that needs it.
@@ -138,7 +143,12 @@ if [ "$CHURN" = serial ]; then
   EVICT_START=""
   EVICT_STEP="cline evictor --config $CFG --once >/dev/null 2>&1"
 else
-  EVICT_START="cline evictor --config $CFG --every 5s --log-file /root/sharedlog/evictor.log &"
+  # Started again after it stops, ten seconds later, as Restart=always and
+  # RestartSec=10 in cline-evictor.service do. Started once, an evictor that
+  # stopped on an archive primary cut off from its peers (2026-12-07, "announce
+  # eviction: timed out while checking out a connection") left the last 45
+  # minutes of an hour with nothing evicted and nothing to say so.
+  EVICT_START="( while [ -f /root/shared_churn.run ] && [ \$(date +%s) -lt \$deadline ]; do cline evictor --config $CFG --every 5s --log-file /root/sharedlog/evictor.log; rc=\$?; echo \"\$(date -u +%T) evictor exited \$rc, started again in 10s\" >> /root/sharedlog/evictor-restarts.log; sleep 10; done ) &"
   EVICT_STEP=":"
 fi
 cat > /tmp/shared_churn.sh <<CH
