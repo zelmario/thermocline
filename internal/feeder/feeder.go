@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -215,6 +216,10 @@ type Feeder struct {
 	// lastPublished paces the position write, which is far more frequent than
 	// the checkpoint because a fallback read waits on it.
 	lastPublished time.Time
+	// lastBeat is when the position record was last written, by a publication
+	// or by keepPositionAlive, in Unix nanoseconds. Atomic, because the beat
+	// runs beside the mirroring loop. Zero until the first publication.
+	lastBeat atomic.Int64
 	// pendingSince is when the oldest event in pending was buffered, and zero
 	// while pending is empty. See dueToFlush.
 	pendingSince time.Time
@@ -515,9 +520,9 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	// meta.NoticeTTL, which is where the two are tied together.
 	ttl := int32(meta.NoticeTTL.Seconds())
 	_, err := meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Evicting).Indexes(), mongo.IndexModel{
-			Keys:    bson.D{{Key: "at", Value: 1}},
-			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_notice_ttl"),
-		})
+		Keys:    bson.D{{Key: "at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_notice_ttl"),
+	})
 	if err != nil {
 		return fmt.Errorf("create evicting ttl index: %w", err)
 	}
@@ -527,9 +532,9 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 
 	// Warming notices expire the same way, for the same reason.
 	_, err = meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Warming).Indexes(), mongo.IndexModel{
-			Keys:    bson.D{{Key: "at", Value: 1}},
-			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_warm_ttl"),
-		})
+		Keys:    bson.D{{Key: "at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_warm_ttl"),
+	})
 	if err != nil {
 		return fmt.Errorf("create warming ttl index: %w", err)
 	}
@@ -539,9 +544,9 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	// answers the same question for the same late reader: a consumer resuming
 	// from a stored token needs the row to still be there. See meta.OwnDDL.
 	_, err = meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.OwnDDL).Indexes(), mongo.IndexModel{
-			Keys:    bson.D{{Key: "at", Value: 1}},
-			Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_ownddl_ttl"),
-		})
+		Keys:    bson.D{{Key: "at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(ttl).SetName("tc_ownddl_ttl"),
+	})
 	if err != nil {
 		return fmt.Errorf("create own ddl ttl index: %w", err)
 	}
@@ -575,9 +580,9 @@ func (f *Feeder) EnsureIndexes(ctx context.Context) error {
 	}
 
 	if _, err := meta.CreateIndex(ctx, f.cold.Database(meta.DB).Collection(meta.Residency).Indexes(), mongo.IndexModel{
-			Keys:    bson.D{{Key: "expiresAt", Value: 1}},
-			Options: options.Index().SetExpireAfterSeconds(0).SetName("tc_residency_expiry"),
-		}); err != nil {
+		Keys:    bson.D{{Key: "expiresAt", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0).SetName("tc_residency_expiry"),
+	}); err != nil {
 		f.log.Warn("could not create the residency expiry index",
 			"err", err,
 			"note", "residency rows are never cleared, so "+meta.DB+"."+meta.Residency+
@@ -645,6 +650,12 @@ func (f *Feeder) Run(ctx context.Context) error {
 	}
 	f.loadUnmirrored(ctx)
 	f.indexTombstonesAtStart(ctx)
+
+	// Stopped when Run returns, whatever ctx does: a beat outliving the feeder
+	// would vouch for one that has stopped.
+	beatCtx, stopBeat := context.WithCancel(ctx)
+	defer stopBeat()
+	go f.keepPositionAlive(beatCtx)
 
 	for {
 		err := f.runOnce(ctx)

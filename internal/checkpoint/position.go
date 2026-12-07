@@ -169,6 +169,23 @@ func (p *Positions) Save(ctx context.Context, id string, at time.Time, ts bson.T
 	return nil
 }
 
+// Beat says the publisher is still alive, and nothing about how far it has got.
+//
+// It renews savedAt on a record that exists and leaves at and ts as they are,
+// so it can run beside Save without ever moving the position backwards: a
+// position read before a Save and written after it would. A record that does
+// not exist yet is left alone, since there is no position to vouch for.
+func (p *Positions) Beat(ctx context.Context, id string) error {
+	_, err := p.coll.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: id}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "savedAt", Value: time.Now().UTC()}}}},
+	)
+	if err != nil {
+		return fmt.Errorf("renew position %q: %w", id, err)
+	}
+	return nil
+}
+
 // At returns how far mirroring has got, and whether a position exists.
 //
 // A missing position is not an error. A feeder from before this existed, or one

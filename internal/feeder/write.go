@@ -986,6 +986,52 @@ func (f *Feeder) publishPosition(ctx context.Context) {
 		return
 	}
 	f.lastPublished = time.Now()
+	f.lastBeat.Store(f.lastPublished.UnixNano())
+}
+
+// positionBeat is how often keepPositionAlive renews a position the mirroring
+// loop has not published for that long. A quarter of the two seconds after
+// which a reader calls the feeder stopped (checkpoint.staleAfter's floor).
+const positionBeat = 500 * time.Millisecond
+
+// keepPositionAlive renews the published position while the mirroring loop is
+// busy elsewhere, so a slow flush is not read as a stopped feeder.
+//
+// The loop publishes after each flush. Measured on 2026-12-07 with the archive
+// at its 3,000 IOPS cap under the Percona load generator, flushes ran past the
+// two seconds after which a router calls the feeder stopped, and a router with
+// no live position cannot clear a point read with its oplog check: 8,820 point
+// reads waited out the barrier for that alone, and most of the 11,935 refused
+// were among them. The position those reads were refused on was true all along:
+// everything up to it was in the archive, which is all it ever claims.
+//
+// A beat renews savedAt and nothing else (Positions.Beat), so it cannot move the
+// position backwards past a publication made at the same moment.
+func (f *Feeder) keepPositionAlive(ctx context.Context) {
+	if f.pos == nil || f.cfg.PositionEvery <= 0 {
+		return
+	}
+	t := time.NewTicker(positionBeat)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		last := f.lastBeat.Load()
+		if last == 0 || time.Since(time.Unix(0, last)) < positionBeat {
+			continue
+		}
+		bctx, cancel := context.WithTimeout(ctx, positionBeat)
+		err := f.pos.Beat(bctx, f.cfg.ID)
+		cancel()
+		if err != nil {
+			f.log.Debug("could not renew the mirroring position", "err", err)
+			continue
+		}
+		f.lastBeat.Store(time.Now().UnixNano())
+	}
 }
 
 // bsonObjectTooLarge is what MongoDB answers when an update would push a
