@@ -54,10 +54,13 @@ func (m *missMemory) again(docID string, now time.Time, window time.Duration) bo
 // runs behind the reply, so this decides nothing a client waits for directly.
 // It decides what the fast tier and the archive spend: each copy-up is a write
 // on the fast tier and the residency and echo bookkeeping on the archive.
-// Measured on a 40 million order adoption with the default: 404,870 copy-ups
-// in twelve minutes, most of them old orders read once by a long tail of
-// lookups, and the throughput of the whole workload 36% below the same
-// cluster without tiering.
+// Measured twice with always, the default then. On a 40 million order
+// adoption: 404,870 copy-ups in twelve minutes, most of them old orders read
+// once by a long tail of lookups, and the throughput of the whole workload 36%
+// below the same cluster without tiering. On 40 million orders under the
+// Percona load generator, latest keys, 85% reads, from 16 to 256 workers:
+// always peaked at 9.6k ops/s and repeated at 12.3k to 14.0k over two runs,
+// against 13.3k for the archive alone. That is why repeated is the default.
 func (r *Router) copyUpRead(docID string) bool {
 	switch r.cfg.CopyUpReads {
 	case config.CopyUpNever:

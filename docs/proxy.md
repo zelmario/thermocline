@@ -15,9 +15,16 @@ looks healthy until an archived document comes back missing.
 Almost every command is forwarded untouched. The proxy acts on two cases:
 
 **A read that found nothing.** If the filter is an exact `_id` and the archive
-has the document, the proxy answers with it and copies it up behind the reply.
-The caller waits about 30 ms once; every read after that is a normal fast tier
-read.
+has the document, the proxy answers with it. The second such read of the same
+document within `router.copy_up_window` (10 minutes by default) also copies it
+up behind the reply, and every read after that is a normal fast tier read.
+
+That is `router.copy_up_reads: repeated`, the default after 0.2.0. Copying up on
+the first read, `always`, was the default before, and it cost 30 to 36% of
+throughput in two 40 million order measurements: most old records are read once,
+and each copy-up is a write on both tiers for a document nobody asks for again.
+Set `always` when old records are read in bursts, or `never` to answer every
+such read from the archive.
 
 **A write that matched nothing.** This is the dangerous one. An update matching
 no document is reported to the driver as success, so an application updating an

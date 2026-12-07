@@ -613,3 +613,6 @@ router:
   dashboard: "0.0.0.0:27110"
   completeness: archive
   residency: 5m
+  # The suites check that a point read of an archived document copies it up
+  # on that read, which is not what the default does since repeated became it.
+  copy_up_reads: always

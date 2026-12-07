@@ -145,14 +145,16 @@ type CopyUpReads string
 
 const (
 	// CopyUpAlways copies every document a point read finds only in the
-	// archive. The behaviour before this setting existed, and the default.
+	// archive. The behaviour before this setting existed, and the default
+	// through 0.2.0.
 	CopyUpAlways CopyUpReads = "always"
 	// CopyUpRepeated copies a document up on its second miss inside
-	// copy_up_window, and answers the first from the archive alone. A read of
-	// an old record that nobody asks for again is the common case in a long
-	// tail, and copying it costs a write on each tier and the bookkeeping that
-	// keeps it from looking like an application insert, for a document the next
-	// sweep evicts again.
+	// copy_up_window, and answers the first from the archive alone. The
+	// default. A read of an old record that nobody asks for again is the
+	// common case in a long tail, and copying it costs a write on each tier,
+	// the bookkeeping that keeps it from looking like an application insert,
+	// and a place on the fast tier for router.residency, for a document that
+	// is not read again. See Router.copyUpRead for what that cost measured.
 	CopyUpRepeated CopyUpReads = "repeated"
 	// CopyUpNever answers every such read from the archive and copies nothing.
 	CopyUpNever CopyUpReads = "never"
@@ -614,7 +616,7 @@ func Default() Config {
 			Residency:      Duration(30 * 24 * time.Hour),
 			ArchiveWait:    Duration(5 * time.Second),
 			Freshness:      FreshnessStrict,
-			CopyUpReads:    CopyUpAlways,
+			CopyUpReads:    CopyUpRepeated,
 			LiveCache:      LiveCacheConfig{MaxBytes: 256 << 20},
 			CopyUpWindow:   Duration(10 * time.Minute),
 			MessageTimeout: Duration(2 * time.Minute),

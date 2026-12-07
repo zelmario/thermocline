@@ -815,3 +815,15 @@ func TestWarmerDirtyLimitAboveWiredTigerTarget(t *testing.T) {
 		t.Fatalf("evictor max_cache_dirty default = %v, want 0.05", got)
 	}
 }
+
+// A point read copies up on the second miss by default: the first-miss copy-up
+// cost 30 to 36% of throughput in two measurements. See Router.copyUpRead.
+func TestDefaultCopyUpReadsIsRepeated(t *testing.T) {
+	r := Default().Router
+	if r.CopyUpReads != CopyUpRepeated {
+		t.Fatalf("default copy_up_reads = %q, want repeated", r.CopyUpReads)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("the default router config is refused: %v", err)
+	}
+}
