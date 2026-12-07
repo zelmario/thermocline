@@ -1,6 +1,9 @@
 [
   { "collection": "orders", "operation": "insert", "filter": {} },
-  { "collection": "orders", "operation": "find", "filter": { "_id": "<long>" }, "limit": 1 },
+  { "collection": "orders", "operation": "find", "filter": { "_id": "<long>" }, "limit": 1, "weight": 90 },
+  { "collection": "orders", "operation": "find", "filter": { "created_at": { "$gte": "<now-1h>" } }, "limit": 20, "weight": 6 },
+  { "collection": "orders", "operation": "find", "filter": { "created_at": { "$gte": "<now-1d>", "$lt": "<now-23h>" } }, "limit": 50, "weight": 3 },
+  { "collection": "orders", "operation": "find", "filter": { "created_at": { "$gte": "<now-365d>", "$lt": "<now-358d>" } }, "limit": 20, "weight": 1 },
   { "collection": "orders", "operation": "updateOne", "filter": { "_id": "<long>" },
     "update": { "$set": { "status": "<string>" } } }
 ]

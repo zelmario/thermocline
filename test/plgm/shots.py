@@ -16,6 +16,8 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 BASE = "http://127.0.0.1:9999"
+# Worker counts drawn for every sweep on the shared time charts.
+PICK = __import__("os").environ.get("PICK", "32,64,256")
 out = sys.argv[1]
 sweeps = sys.argv[2:]
 runs = json.load(urllib.request.urlopen(BASE + "/api/run-history"))
@@ -48,10 +50,23 @@ with sync_playwright() as p:
         for tab, name in (("overview", "live-metrics"), ("latency", "latency")):
             pg.click(f"button[data-dashtab={tab}]")
             shot(pg, f"{out}/sweep{i}-{name}.png")
-    # Every sweep's runs on the same charts.
+    # The same worker counts of every sweep on the time charts, side by side:
+    # Compare Runs draws at most 8 lines, so not every count of two sweeps.
     if len(sweeps) > 1:
         pg.click("button[data-dashtab=compare]")
-        pg.evaluate("""(ss) => { for (const b of document.querySelectorAll('button[data-sweep]')) if (ss.includes(b.dataset.sweep)) b.click(); }""", sweeps)
+        pg.wait_for_timeout(2000)
+        pg.get_by_role("button", name="Clear").first.click()
+        counts = [f" - {w} workers" for w in PICK.split(",")]
+        ticked = pg.evaluate("""(counts) => {
+            let n = 0;
+            for (const cb of document.querySelectorAll('input[type=checkbox]')) {
+                const box = cb.closest('div, fieldset, label');
+                let el = cb, txt = '';
+                for (let i = 0; i < 4 && el; i++, el = el.parentElement) { txt = el.textContent || ''; if (/ workers/.test(txt)) break; }
+                if (counts.some(c => txt.includes(c)) && !cb.checked) { cb.click(); n++; }
+            }
+            return n; }""", counts)
+        print("ticked", ticked)
         shot(pg, f"{out}/all-compare.png")
     b.close()
 print("shots:", out, len(sweeps), "sweeps")
