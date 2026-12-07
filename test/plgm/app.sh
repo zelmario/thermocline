@@ -9,6 +9,8 @@
 #   MODE=warm bash app.sh                      fill the fast tier with the last AGE
 #   MODE=tc KEEPHOT=1 bash app.sh              a ladder through a fresh router on that
 #   MODE=tc bash app.sh                        the same on an empty fast tier
+#   MODE=webui bash app.sh                     start plgm's Web UI on 127.0.0.1:9999
+#   WEBUI=1 MODE=alone|tc bash app.sh          the ladder as one Concurrency Sweep in it
 #
 # Each step of the ladder runs SECS seconds at one of WORKERS concurrencies.
 # Every run first removes what earlier runs inserted and Thermocline's state,
@@ -93,6 +95,71 @@ if [ "$MODE" = load ]; then
   [ "$h" = ok ] || { t "load: rsCold is $h after the load"; exit 3; }
   exit 0
 fi
+
+# plgm's own Web UI, so its dashboards show the runs: Live Metrics while a
+# sweep goes, and Compare Runs with both arms on the same charts afterwards.
+# It listens on 127.0.0.1 only; reach it with ssh -L 9999:127.0.0.1:9999.
+# Its stored runs are what Compare Runs draws, so keep enough of them for two
+# sweeps of five counts and a repeat (the default of 5 would drop the first).
+API=http://127.0.0.1:${WEBUI_PORT:-9999}
+webui() {
+  pkill -f "^$PLGM --webui" ; sleep 1
+  { plgmcfg 16 "$SECS" "mongodb://127.0.0.1:27801/" 0; echo "trend_history_runs: 50"; } > "$OUT/webui.yaml"
+  # Its run history goes under the directory it starts in. Not `cd && setsid &`:
+  # that backgrounds a subshell still holding this ssh session's output open.
+  (cd "$OUT" && exec setsid nohup "$PLGM" --webui --webui-port "${WEBUI_PORT:-9999}" "$OUT/webui.yaml" > "$OUT/webui.log" 2>&1 < /dev/null) > /dev/null 2>&1 &
+  for _ in $(seq 30); do curl -sf "$API/api/stats" > /dev/null && { t "webui: plgm answers on $API"; return 0; }; sleep 1; done
+  t "webui: plgm did not answer on $API, see webui.log"; exit 3
+}
+if [ "$MODE" = webui ]; then
+  webui
+  exit 0
+fi
+
+# sweep: one Concurrency Sweep in plgm's Web UI, over WORKERS against URI,
+# with the workload every ladder step uses, then waited on to its end. Each
+# count runs SECS, with PAUSE between counts for the step before to settle.
+sweep() {
+  local label rs resp s last="" d
+  # A started plgm keeps the last run's connection settings as the base of the
+  # next: a sweep of rsCold left replicaset_name behind, and the next one, at
+  # the router with directConnection, found no server ("Type: Single,
+  # Servers: []"). A blank field cannot clear it, so plgm starts again from its
+  # own config. Its stored runs are on disk and stay.
+  webui
+  [ "$MODE" = tc ] && ready
+  label=${LABEL:-$([ "$MODE" = tc ] && echo "With Thermocline" || echo "Without Thermocline")}
+  rs=$(echo "$URI" | sed -n 's/.*replicaSet=\([^&]*\).*/\1/p')
+  local args=(-F uri="$URI" -F auth_source=admin -F default_workload=false -F skip_seed=true
+    -F drop_collections=false -F documents_count=1 -F max_pool_size=1024
+    -F collections_file=@orders.json -F queries_file=@queries.json
+    -F load_profile_kind=sweep -F load_profile_sweep_workers="$(echo $WORKERS | tr ' ' ',')"
+    -F duration="${SECS}s" -F interval_delay="${PAUSE:-45s}" -F access_pattern_kind="$DIST"
+    -F find_percent=85 -F update_percent=10 -F insert_percent=5 -F delete_percent=0
+    -F bulk_insert_percent=0 -F aggregate_percent=0 -F transaction_percent=0
+    -F trend_run_label="$label")
+  [ -n "$rs" ] && args+=(-F replicaset_name="$rs")
+  resp=$(curl -s "${args[@]}" "$API/api/start")
+  echo "$resp" > "$OUT/sweep-$MODE.start.json"
+  echo "$resp" | grep -q '"status": *"error"' && { t "webui: the sweep did not start: $resp"; exit 3; }
+  t "webui: sweep \"$label\" started over $WORKERS workers, ${SECS}s each"
+  while :; do
+    sleep 15
+    s=$(curl -s "$API/api/stats" | python3 -c '
+import json, sys
+d = (json.load(sys.stdin) or {}).get("sweep") or {}
+print(d.get("state", ""), "level", d.get("level", ""), "of", d.get("levels", ""), "workers", d.get("current_workers", ""), (d.get("message") or "")[:160])' 2>/dev/null)
+    [ "$s" != "$last" ] && { t "webui: $s"; last=$s; }
+    if [ "$MODE" = tc ]; then
+      for d in feeder router evictor; do
+        pgrep -f "^$X $d --config $CFG" > /dev/null || { t "webui: the $d stopped during the sweep"; curl -s -X POST "$API/api/stop" > /dev/null; exit 4; }
+      done
+    fi
+    case "${s%% *}" in done) break;; stopped|failed) exit 4;; esac
+  done
+  [ "$MODE" = tc ] && curl -s http://127.0.0.1:27811/api/snapshot > "$OUT/sweep-tc.snapshot.json"
+  curl -s "$API/api/run-history" > "$OUT/run-history.json"
+}
 
 stopAll() {
   for p in $(pgrep -f "^$X (router|feeder|evictor|warmer) --config $CFG"); do kill "$p"; done
@@ -215,6 +282,11 @@ if [ "$MODE" = tc ]; then
   start
   URI=$RT
   t "tc: adopted, fast tier $([ "${KEEPHOT:-0}" = 1 ] && echo "kept, $HOTN orders" || echo empty), AGE $AGE, live cache $LIVEB"
+fi
+if [ "${WEBUI:-0}" = 1 ]; then
+  sweep
+  t "done"
+  exit 0
 fi
 for w in $WORKERS; do
   L="$MODE${KEEPHOT:+-hot}-$DIST-w$w${TAG:+-$TAG}"

@@ -7,6 +7,9 @@
 #   MODE=warm test/plgm/stage.sh run            fill the fast tier with the last AGE
 #   MODE=tc KEEPHOT=1 test/plgm/stage.sh run    a ladder through Thermocline on that
 #   test/plgm/stage.sh fetch DIR                copy every result here
+#   test/plgm/stage.sh webui                    plgm's Web UI on the app node, port 9999
+#   WEBUI=1 MODE=alone test/plgm/stage.sh run   the ladder as a sweep in that Web UI
+#   test/plgm/stage.sh cap on|off               the archive as an outgrown cluster, or not
 #
 # A run records vmstat and iostat every 5s on every node, and pidstat for cline
 # and plgm on the app node, so a result says which machine ran out first.
@@ -27,6 +30,7 @@ APP=$(ip app)
 DBS=$(echo "$IPS" | jq -r 'keys[] | select(test("^(hot|cold)[0-9]$"))')
 ENV="RECORDS=${RECORDS:-40000000} SECS=${SECS:-180} DIST=${DIST:-latest} AGE=${AGE:-30d} LIVE=${LIVE:-true}"
 ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP}"
+ENV="$ENV ${WEBUI:+WEBUI=$WEBUI} ${PAUSE:+PAUSE=$PAUSE} ${LABEL:+LABEL='$LABEL'}"
 
 ship() {
   tar -cz -C test/plgm app.sh orders.json queries.json | $SSH root@"$APP" "mkdir -p /root/plgm-rig /root/plgm-out && tar -xz -C /root/plgm-rig"
@@ -107,6 +111,38 @@ run)
       $SSH root@"$APP" "mkdir -p /root/plgm-out/mon && tar -xz -C /root/plgm-out/mon" 2>/dev/null
   done
   exit $rc
+  ;;
+webui)
+  ship
+  $SSH root@"$APP" "cd /root/plgm-rig && MODE=webui $ENV bash app.sh" || exit 2
+  echo "webui: ssh -L 9999:127.0.0.1:9999 root@$APP, then open http://127.0.0.1:9999"
+  ;;
+cap)
+  # The archive as the cluster it stands for, one the data has outgrown: a
+  # 2.5GB WiredTiger cache, mongod's memory with the page cache in it held to
+  # 4GB, and 3,000 IOPS each way on the data volume. The shape of the 2026-10
+  # YCSB runs (1.6x to 3.1x); a result measured with it says so.
+  case "${2:-}" in
+  on)  conf='cacheSizeGB: 2.5' ;;
+  off) conf='' ;;
+  *) echo "cap on|off" >&2; exit 2 ;;
+  esac
+  for n in $(echo "$DBS" | grep cold); do
+    $SSH root@"$(ip "$n")" "set -e
+      sed -i '/cacheSizeGB/d' /etc/mongod.conf
+      if [ -n '$conf' ]; then
+        grep -q '^  wiredTiger:' /etc/mongod.conf || sed -i 's/^storage:/storage:\n  wiredTiger:\n    engineConfig:\n      cacheSizeGB: 2.5/' /etc/mongod.conf
+        grep -q cacheSizeGB /etc/mongod.conf || sed -i 's/^    engineConfig:/    engineConfig:\n      $conf/' /etc/mongod.conf
+        dev=\$(findmnt -no SOURCE --target \$(awk '/dbPath:/{print \$2}' /etc/mongod.conf))
+        mkdir -p /etc/systemd/system/mongod.service.d
+        printf '[Service]\nMemoryMax=4G\nIOReadIOPSMax=%s 3000\nIOWriteIOPSMax=%s 3000\n' \$dev \$dev > /etc/systemd/system/mongod.service.d/cap.conf
+      else
+        rm -f /etc/systemd/system/mongod.service.d/cap.conf
+      fi
+      systemctl daemon-reload
+      echo $n: \$(grep -c cacheSizeGB /etc/mongod.conf) cache cap, \$(ls /etc/systemd/system/mongod.service.d/cap.conf 2>/dev/null | wc -l) systemd cap" || exit 2
+  done
+  echo "cap: takes effect at the next restart (every run's coldstart)"
   ;;
 fetch)
   D=${2:?fetch needs a directory}
