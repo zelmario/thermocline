@@ -191,6 +191,16 @@ type RouterConfig struct {
 	// to the archive at once. Zero, the default, is no bound. See
 	// Router.acquireArchiveRead.
 	ArchiveReadConcurrency int `yaml:"archive_read_concurrency"`
+	// PrivilegesTTL is how long a connection's privileges, as the fast tier
+	// stated them, are used before it is asked again, while authentication is
+	// proxied. Every guarded write asked on every call: a round trip and 13 KB
+	// of privileges built by mongod for a root user, about 190us of the fast
+	// tier's time per write. A role revoked from a user with a connection open
+	// takes up to this long to reach the router's guards; the fast tier still
+	// judges the command itself the moment it arrives. Zero asks every time.
+	// mongos holds the same answer for userCacheInvalidationIntervalSecs, 30
+	// seconds by default.
+	PrivilegesTTL Duration `yaml:"privileges_ttl"`
 	// ClaimGrace is how much longer than the ordinary claim cache TTL a router
 	// may keep answering from a completeness claim it can no longer re-read,
 	// because the archive is unreachable. Zero, the default, is no grace at all.
@@ -621,6 +631,7 @@ func Default() Config {
 			ArchiveWait:    Duration(5 * time.Second),
 			Freshness:      FreshnessStrict,
 			CopyUpReads:    CopyUpRepeated,
+			PrivilegesTTL:  Duration(time.Second),
 			LiveCache:      LiveCacheConfig{MaxBytes: 256 << 20},
 			CopyUpWindow:   Duration(10 * time.Minute),
 			MessageTimeout: Duration(2 * time.Minute),
@@ -1025,6 +1036,9 @@ func (r RouterConfig) Validate() error {
 	// it stands, deleted documents included, nothing is refused and nothing is
 	// counted as stale, so ThermoclineStaleRead cannot fire. Accepted as zero
 	// with permissive, which says that out loud.
+	if r.PrivilegesTTL < 0 {
+		return fmt.Errorf("router.privileges_ttl must not be negative, got %s", r.PrivilegesTTL.D())
+	}
 	switch {
 	case r.ArchiveWait < 0:
 		return fmt.Errorf("router.archive_wait must not be negative, got %s", r.ArchiveWait.D())

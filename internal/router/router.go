@@ -339,6 +339,9 @@ type Stats struct {
 	// under router.archive_read_concurrency, and ArchiveReadQueueNanos the
 	// time they waited in all. See acquireArchiveRead.
 	ArchiveReadsQueued, ArchiveReadQueueNanos atomic.Int64
+	// PrivilegesRemembered counts guarded writes judged on privileges asked
+	// for less than router.privileges_ttl before, without a round trip.
+	PrivilegesRemembered atomic.Int64
 	// FamClaimed counts sorted findAndModifys whose document the archive named
 	// inside the fast tier's claim, so neither held nor copied up. See
 	// guardSortedFindAndModify.
@@ -1139,12 +1142,14 @@ type conn struct {
 	cls Class
 
 	// proxKey is the digest of the last authInfo this connection's client was
-	// asked for, and proxGrants and proxUsers what it parsed to. Only the parse
-	// is remembered, never the answer: see proxiedGrants.
+	// asked for, and proxGrants and proxUsers what it parsed to. proxAt is when
+	// that answer came, used for router.privileges_ttl; zero once the
+	// connection starts authenticating again. See proxiedGrants.
 	proxKey    [32]byte
 	proxKeyed  bool
 	proxGrants authz.Grants
 	proxUsers  []string
+	proxAt     time.Time
 
 	// pendingKeys are unique key claims made for the insert now in flight, kept
 	// so they can be released if the fast tier rejects it.
@@ -1697,6 +1702,11 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 	// Who this connection is, while authentication is proxied. Read on the way
 	// past, believed only once the fast tier has accepted it. See
 	// observeauth.go.
+	if nameErr == nil {
+		// Before the MoreToCome test: a logout sent without waiting for its
+		// reply still ends the identity.
+		c.forgetPrivilegesOn(name)
+	}
 	if nameErr == nil && !c.r.cfg.TerminateAuth && !msg.MoreToCome() {
 		if cmd, cerr := msg.CommandDoc(); cerr == nil {
 			c.noteProxiedAuth(name, cmd)

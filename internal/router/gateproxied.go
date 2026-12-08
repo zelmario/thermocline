@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"sort"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
@@ -153,7 +154,13 @@ func (c *conn) proxiedGate(msg *wire.Message, name, db string) (*wire.Message, b
 
 // proxiedGrants asks the fast tier, on the client's own connection, what the
 // client may do. users is who the connection is authenticated as, user@db.
+// An answer younger than router.privileges_ttl is used again without asking.
 func (c *conn) proxiedGrants() (grants authz.Grants, users []string, ok bool) {
+	if ttl := c.r.cfg.PrivilegesTTL.D(); ttl > 0 && c.proxKeyed && !c.proxAt.IsZero() && time.Since(c.proxAt) < ttl {
+		c.r.Stats.PrivilegesRemembered.Add(1)
+		return c.proxGrants, append([]string(nil), c.proxUsers...), true
+	}
+	asked := time.Now()
 	probe, err := wire.NewMsg(0, 0, bson.D{
 		{Key: "connectionStatus", Value: 1},
 		{Key: "showPrivileges", Value: true},
@@ -179,6 +186,7 @@ func (c *conn) proxiedGrants() (grants authz.Grants, users []string, ok bool) {
 	}
 	key, keyed := authInfoKey(info)
 	if keyed && c.proxKeyed && key == c.proxKey {
+		c.proxAt = asked
 		return c.proxGrants, append([]string(nil), c.proxUsers...), true
 	}
 	var res struct {
@@ -202,7 +210,28 @@ func (c *conn) proxiedGrants() (grants authz.Grants, users []string, ok bool) {
 	}
 	c.proxKey, c.proxKeyed = key, keyed
 	c.proxGrants, c.proxUsers = g, users
+	c.proxAt = asked
 	return g, append([]string(nil), users...), true
+}
+
+// forgetPrivilegesOn drops the privileges remembered for router.privileges_ttl
+// when a command can change who the connection is: whoever it is about to
+// become, those were someone else's.
+func (c *conn) forgetPrivilegesOn(name string) {
+	if changesIdentity(name) {
+		c.proxAt = time.Time{}
+	}
+}
+
+// changesIdentity reports whether a command can change who its connection is
+// authenticated as: a handshake can carry the first SCRAM message, and the
+// rest are authentication itself.
+func changesIdentity(name string) bool {
+	switch name {
+	case "saslStart", "saslContinue", "authenticate", "logout":
+		return true
+	}
+	return isHello(name)
 }
 
 // authInfoKey is a digest of what an authInfo says, in an order of its own.

@@ -475,3 +475,51 @@ func TestAuthInfoKeyIgnoresOnlyPrivilegeOrder(t *testing.T) {
 		}
 	}
 }
+
+// With router.privileges_ttl the fast tier is asked once per window, not once
+// per write. A role revoked inside the window reaches the guards when it ends,
+// and a connection that starts authenticating again forgets what it was told.
+func TestProxiedGateRemembersPrivilegesForTheirTTL(t *testing.T) {
+	f := &fastTier{users: alice, privileges: bson.A{privilege("shop", "orders", "insert")}}
+	c := gatedConn(t, f)
+	c.r.cfg.PrivilegesTTL = config.Duration(time.Hour)
+	for i := 0; i < 3; i++ {
+		if _, denied := c.proxiedGate(command(t, insertOrders), "insert", "shop"); denied {
+			t.Fatalf("write %d: an insert the user is granted was refused", i+1)
+		}
+	}
+	if got := len(f.probes); got != 1 {
+		t.Fatalf("the fast tier was asked %d times for 3 writes inside the window, want 1: %v", got, f.probes)
+	}
+	if got := c.r.Stats.PrivilegesRemembered.Load(); got != 2 {
+		t.Fatalf("privileges_remembered %d, want 2", got)
+	}
+
+	f.privileges = bson.A{privilege("shop", "", "find")}
+	c.proxAt = time.Now().Add(-2 * time.Hour)
+	if _, denied := c.proxiedGate(command(t, insertOrders), "insert", "shop"); !denied {
+		t.Fatal("an insert after the window ended was judged on the privileges from before the revoke")
+	}
+
+	f.privileges = bson.A{privilege("shop", "orders", "insert")}
+	c.proxAt = time.Now()
+	c.forgetPrivilegesOn("saslStart")
+	if _, denied := c.proxiedGate(command(t, insertOrders), "insert", "shop"); denied {
+		t.Fatal("after authenticating again the connection was judged on what it was told before")
+	}
+	if got := len(f.probes); got != 3 {
+		t.Fatalf("the fast tier was asked %d times, want 3 (first, after the window, after saslStart): %v", got, f.probes)
+	}
+	for _, name := range []string{"saslContinue", "authenticate", "logout", "hello", "isMaster", "ismaster"} {
+		c.proxAt = time.Now()
+		c.forgetPrivilegesOn(name)
+		if !c.proxAt.IsZero() {
+			t.Errorf("%s did not forget the remembered privileges", name)
+		}
+	}
+	c.proxAt = time.Now()
+	c.forgetPrivilegesOn("insert")
+	if c.proxAt.IsZero() {
+		t.Error("an insert forgot the remembered privileges")
+	}
+}
