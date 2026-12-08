@@ -244,7 +244,7 @@ EOF
 
 start() {
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  setsid nohup $X feeder --config $CFG --log-file "$OUT/feeder.log" >/dev/null 2>&1 < /dev/null &
+  setsid nohup $X feeder --config $CFG --log-file "$OUT/feeder.log" ${FEEDER_PPROF:+--pprof $FEEDER_PPROF} >/dev/null 2>&1 < /dev/null &
   sleep 3
   setsid nohup $X router --config $CFG --log-file "$OUT/router.log" >/dev/null 2>&1 < /dev/null &
   for _ in $(seq 60); do msh "$RT" "db.adminCommand({ping: 1}).ok" 2>/dev/null | grep -q 1 && break; sleep 1; done

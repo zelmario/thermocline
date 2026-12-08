@@ -163,6 +163,7 @@ func runFeeder(args []string) error {
 	path := fs.String("config", "/etc/cline.yaml", "path to cline.yaml")
 	logPath := fs.String("log-file", "", "append logs here instead of stderr, overriding log.file")
 	verbose := fs.Bool("v", false, "log every batch written")
+	pprofAddr := fs.String("pprof", "", "serve Go's profiler here, as router.pprof does for the router (keep it on localhost)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -182,6 +183,11 @@ func runFeeder(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Mirroring that falls behind with the archive idle is the feeder's own
+	// time, and only a profile of it says where.
+	if *pprofAddr != "" {
+		go servePprof(ctx, *pprofAddr, log)
+	}
 
 	fastPrimary := primarywatch.New()
 	hot, err := connect(ctx, cfg.Hot.URI, "hot", fastPrimary.Monitor())
