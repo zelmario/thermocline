@@ -125,6 +125,18 @@ Range queries are governed by the watermark below.
   acknowledged write was present, none was applied twice, and a retry finished
   the job.
 
+  Proxied, the proxy also has to know what a client may do before its guards
+  act on a write with the proxy's own credentials, so it asks the fast tier
+  (`connectionStatus` with `showPrivileges`) on the client's connection. Asked
+  on every write, that was a round trip and, for a root user, 13 KB of
+  privileges mongod builds each time: 429 µs against 240 µs without them on the
+  Docker test box. `router.privileges_ttl`, 1s by default, reuses an answer
+  that young on the same connection, and a connection that authenticates again
+  or logs out drops it at once. A role revoked from a user with a connection
+  open reaches the guards up to that late; the fast tier still judges the write
+  itself. mongos holds the same answer for `userCacheInvalidationIntervalSecs`,
+  30 seconds by default. Set 0 to ask every time.
+
   The client's retry is a new connection, and that connection waits up to 20
   seconds for the fast tier to have a primary rather than failing outright,
   which is the pause a driver would have had. That wait used to be reachable

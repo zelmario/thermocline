@@ -349,6 +349,17 @@ router:
   # message_timeout: 2m
   # max_connections: 20000
 
+  # With authentication proxied, a write to a tiered collection is judged on the
+  # client's privileges before the proxy's guards act on it, and the proxy asks
+  # the fast tier for them on the client's own connection. An answer is reused
+  # for this long on that connection, then asked again; authenticating again or
+  # logging out drops it at once. A role revoked from a user whose connection is
+  # open reaches the guards up to this late; the fast tier judges the write
+  # itself when it arrives. mongos holds the same answer 30s by default. 0 asks
+  # on every write: a round trip and, for a root user, 13 KB of privileges.
+  #
+  # privileges_ttl: 1s
+
   # Answer, rather than refuse, a pipeline that the archive has to answer and
   # that also reads a collection nothing here tiers.
   #
