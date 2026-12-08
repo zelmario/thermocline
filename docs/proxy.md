@@ -50,6 +50,21 @@ is taken, and their average went from 35 to 197 ms. The dashboard's
 `archive_reads_queued` and `archive_read_queue_ms` show how often and how long
 reads waited for a slot.
 
+Turn it on only when reads are being refused. On Hetzner with 40
+million orders, the archive capped to a 2.5 GB cache and 3,000 IOPS, and the
+same mix from 16 to 256 clients, mirroring kept up. With no bound the proxy
+refused 395 and 237 commands in two whole runs, out of about 10 million. The
+bound saved few refusals there and added its queue to the latency (ops/s and
+p95 at 256 clients, refusals over the whole run):
+
+| `archive_read_concurrency` | ops/s | refused | p95 |
+|---|---|---|---|
+| 0 (two runs) | 11,024 / 11,055 | 395 / 237 | 36 / 43 ms |
+| 16 | 11,419 | 103 | 72 ms |
+| 32 | 10,868 | 161 | 48 ms |
+
+Watch `thermocline_refused_total` first. If it stays near zero, leave the bound off.
+
 **A write that matched nothing.** This is the dangerous one. An update matching
 no document is reported to the driver as success, so an application updating an
 archived record is told the write happened when nothing did. Here the copy-up is

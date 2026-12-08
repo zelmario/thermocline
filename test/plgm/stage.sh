@@ -10,6 +10,7 @@
 #   test/plgm/stage.sh webui                    plgm's Web UI on the app node, port 9999
 #   WEBUI=1 MODE=alone test/plgm/stage.sh run   the ladder as a sweep in that Web UI
 #   test/plgm/stage.sh cap on|off               the archive as an outgrown cluster, or not
+#   ARCHIVE_READS=16 ... run                    router.archive_read_concurrency: 16
 #
 # A run records vmstat and iostat every 5s on every node, and pidstat for cline
 # and plgm on the app node, so a result says which machine ran out first.
@@ -29,7 +30,7 @@ APP=$(ip app)
 [ -n "$APP" ] && [ "$APP" != null ] || { echo "no app node in the terraform state" >&2; exit 2; }
 DBS=$(echo "$IPS" | jq -r 'keys[] | select(test("^(hot|cold)[0-9]$"))')
 ENV="RECORDS=${RECORDS:-40000000} SECS=${SECS:-180} DIST=${DIST:-latest} AGE=${AGE:-30d} LIVE=${LIVE:-true}"
-ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP}"
+ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP} ${ARCHIVE_READS:+ARCHIVE_READS=$ARCHIVE_READS}"
 ENV="$ENV ${WEBUI:+WEBUI=$WEBUI} ${PAUSE:+PAUSE=$PAUSE} ${LABEL:+LABEL='$LABEL'}"
 
 ship() {

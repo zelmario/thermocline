@@ -234,6 +234,7 @@ router:
   # rule too, which the evictor then takes back: 673,689 copy-ups in nine
   # minutes on 2026-12-04, and the feeder fell behind reading them.
   copy_up_reads: ${COPYUP:-repeated}
+  archive_read_concurrency: ${ARCHIVE_READS:-0}
   live_cache:
     enabled: $LIVEB
     max_staleness: ${STALE:-0s}
