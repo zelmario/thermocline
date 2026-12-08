@@ -10,6 +10,7 @@
 #   test/plgm/stage.sh webui                    plgm's Web UI on the app node, port 9999
 #   WEBUI=1 MODE=alone test/plgm/stage.sh run   the ladder as a sweep in that Web UI
 #   test/plgm/stage.sh cap on|off               the archive as an outgrown cluster, or not
+#   CAP_CACHE=1 CAP_IOPS=1000 ... cap on        a tighter one (defaults 2.5 GB, 3,000 IOPS)
 #   ARCHIVE_READS=16 ... run                    router.archive_read_concurrency: 16
 #
 # A run records vmstat and iostat every 5s on every node, and pidstat for cline
@@ -30,7 +31,7 @@ APP=$(ip app)
 [ -n "$APP" ] && [ "$APP" != null ] || { echo "no app node in the terraform state" >&2; exit 2; }
 DBS=$(echo "$IPS" | jq -r 'keys[] | select(test("^(hot|cold)[0-9]$"))')
 ENV="RECORDS=${RECORDS:-40000000} SECS=${SECS:-180} DIST=${DIST:-latest} AGE=${AGE:-30d} LIVE=${LIVE:-true}"
-ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP} ${ARCHIVE_READS:+ARCHIVE_READS=$ARCHIVE_READS}"
+ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP} ${ARCHIVE_READS:+ARCHIVE_READS=$ARCHIVE_READS} ${PRIV_TTL:+PRIV_TTL=$PRIV_TTL}"
 ENV="$ENV ${WEBUI:+WEBUI=$WEBUI} ${PAUSE:+PAUSE=$PAUSE} ${LABEL:+LABEL='$LABEL'}"
 
 ship() {
@@ -124,7 +125,7 @@ cap)
   # 4GB, and 3,000 IOPS each way on the data volume. The shape of the 2026-10
   # YCSB runs (1.6x to 3.1x); a result measured with it says so.
   case "${2:-}" in
-  on)  conf='cacheSizeGB: 2.5' ;;
+  on)  conf="cacheSizeGB: ${CAP_CACHE:-2.5}" ;;
   off) conf='' ;;
   *) echo "cap on|off" >&2; exit 2 ;;
   esac
@@ -132,11 +133,11 @@ cap)
     $SSH root@"$(ip "$n")" "set -e
       sed -i '/cacheSizeGB/d' /etc/mongod.conf
       if [ -n '$conf' ]; then
-        grep -q '^  wiredTiger:' /etc/mongod.conf || sed -i 's/^storage:/storage:\n  wiredTiger:\n    engineConfig:\n      cacheSizeGB: 2.5/' /etc/mongod.conf
+        grep -q '^  wiredTiger:' /etc/mongod.conf || sed -i 's/^storage:/storage:\n  wiredTiger:\n    engineConfig:\n      $conf/' /etc/mongod.conf
         grep -q cacheSizeGB /etc/mongod.conf || sed -i 's/^    engineConfig:/    engineConfig:\n      $conf/' /etc/mongod.conf
         dev=\$(findmnt -no SOURCE --target \$(awk '/dbPath:/{print \$2}' /etc/mongod.conf))
         mkdir -p /etc/systemd/system/mongod.service.d
-        printf '[Service]\nMemoryMax=4G\nIOReadIOPSMax=%s 3000\nIOWriteIOPSMax=%s 3000\n' \$dev \$dev > /etc/systemd/system/mongod.service.d/cap.conf
+        printf '[Service]\nMemoryMax=4G\nIOReadIOPSMax=%s ${CAP_IOPS:-3000}\nIOWriteIOPSMax=%s ${CAP_IOPS:-3000}\n' \$dev \$dev > /etc/systemd/system/mongod.service.d/cap.conf
       else
         rm -f /etc/systemd/system/mongod.service.d/cap.conf
       fi

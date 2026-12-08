@@ -92,3 +92,14 @@ variable "private_only" {
   type        = list(string)
   default     = []
 }
+
+variable "server_types" {
+  description = <<-EOT
+    A server type for one node by name, over its set's type: { hot1 = "ccx33" }
+    gives the fast tier's primary more cores than its secondaries, inside the
+    account's dedicated core limit (25 on 2026-12-08, where three ccx33 and a
+    ccx33 app node are 32).
+  EOT
+  type        = map(string)
+  default     = {}
+}

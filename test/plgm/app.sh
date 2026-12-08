@@ -157,7 +157,7 @@ print(d.get("state", ""), "level", d.get("level", ""), "of", d.get("levels", "")
     fi
     case "${s%% *}" in done) break;; stopped|failed) exit 4;; esac
   done
-  [ "$MODE" = tc ] && curl -s http://127.0.0.1:27811/api/snapshot > "$OUT/sweep-tc.snapshot.json"
+  [ "$MODE" = tc ] && curl -s http://127.0.0.1:27811/api/snapshot > "$OUT/sweep-tc${TAG:+-$TAG}.snapshot.json"
   curl -s "$API/api/run-history" > "$OUT/run-history.json"
 }
 
@@ -235,6 +235,7 @@ router:
   # minutes on 2026-12-04, and the feeder fell behind reading them.
   copy_up_reads: ${COPYUP:-repeated}
   archive_read_concurrency: ${ARCHIVE_READS:-0}
+  privileges_ttl: ${PRIV_TTL:-1s}
   live_cache:
     enabled: $LIVEB
     max_staleness: ${STALE:-0s}

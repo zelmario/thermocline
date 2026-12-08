@@ -67,7 +67,7 @@ resource "random_password" "dba" {
 resource "hcloud_server" "db" {
   for_each     = local.dbs
   name         = "${var.name_prefix}-${each.key}"
-  server_type  = local.type[each.value.set]
+  server_type  = lookup(var.server_types, each.key, local.type[each.value.set])
   image        = var.image
   location     = var.location
   ssh_keys     = [hcloud_ssh_key.admin.id]
