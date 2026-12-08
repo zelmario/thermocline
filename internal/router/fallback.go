@@ -337,13 +337,26 @@ func (c *conn) answerFromArchive(ctx context.Context, msg *wire.Message, db, col
 		if out, ok := c.takeSpec(ctx, msg, db+"."+coll, *c.archivePoint, count); ok {
 			return out, nil
 		}
-		if out, ok := c.pointReadInParallel(ctx, msg, db, coll, *c.archivePoint, rewritten, batchSize, budget, count); ok {
+		release, out, done, serr := c.archiveSlot(ctx, msg, budget, waitedFrom)
+		if done {
+			return out, serr
+		}
+		out, ok := c.pointReadInParallel(ctx, msg, db, coll, *c.archivePoint, rewritten, batchSize, budget, count)
+		release()
+		if ok {
 			return out, nil
 		}
 	}
 	if ferr := c.archiveReadIsFresh(ctx, db+"."+coll, waitedFrom, budget); ferr != nil {
 		return nil, ferr
 	}
+	// The slot is taken after the freshness wait, which reads nothing from
+	// the archive's disk, and held until the first batch is in hand.
+	release, out, done, serr := c.archiveSlot(ctx, msg, budget, waitedFrom)
+	if done {
+		return out, serr
+	}
+	defer release()
 
 	// The archive gets what is left of the caller's deadline, not the whole of
 	// it a second time.
@@ -1500,4 +1513,33 @@ func withRemainingTime(cmd bson.D, budget, spent time.Duration) bson.D {
 		}
 	}
 	return cmd
+}
+
+// archiveSlot takes a slot for an application read of the archive, bounded by
+// the caller's maxTimeMS where it set one. done says the read must not go on:
+// out is then the reply to send, MongoDB's own MaxTimeMSExpired when the
+// caller's deadline ran out in the queue, or err says why not. See
+// acquireArchiveRead.
+func (c *conn) archiveSlot(ctx context.Context, msg *wire.Message, budget time.Duration,
+	from time.Time) (release func(), out *wire.Message, done bool, err error) {
+	sctx := ctx
+	if budget > 0 {
+		left := budget - time.Since(from)
+		if left <= 0 {
+			left = time.Millisecond
+		}
+		var cancel context.CancelFunc
+		sctx, cancel = context.WithTimeout(ctx, left)
+		defer cancel()
+	}
+	release, err = c.r.acquireArchiveRead(sctx)
+	if err == nil {
+		return release, nil, false, nil
+	}
+	if budget > 0 && ctx.Err() == nil {
+		out, err = c.r.commandErrorWithCode(msg.Header.RequestID, msg.Header.RequestID,
+			"operation exceeded time limit", maxTimeMSExpiredCode, "MaxTimeMSExpired")
+		return nil, out, true, err
+	}
+	return nil, nil, true, err
 }

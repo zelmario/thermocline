@@ -46,10 +46,14 @@ type Router struct {
 	cfg config.RouterConfig
 	// missed remembers recent point-read misses, for copy_up_reads: repeated.
 	missed missMemory
-	hot    *mongo.Client
-	cold   *mongo.Client
-	marks  *watermark.Store
-	log    *slog.Logger
+	// archiveReads holds a slot for every application read in flight to the
+	// archive, when router.archive_read_concurrency bounds them. See
+	// acquireArchiveRead.
+	archiveReads chan struct{}
+	hot          *mongo.Client
+	cold         *mongo.Client
+	marks        *watermark.Store
+	log          *slog.Logger
 
 	// olderArchive holds the two releases when the archive is behind the fast
 	// tier, which only a deployment running with allow_version_skew reaches. It
@@ -331,6 +335,10 @@ type Stats struct {
 	// OplogChecksWaited counts the checks answered from memory after waiting
 	// for the tracker to reach the window's end. See touchReachWait.
 	OplogChecksWaited atomic.Int64
+	// ArchiveReadsQueued counts application reads that waited for a slot
+	// under router.archive_read_concurrency, and ArchiveReadQueueNanos the
+	// time they waited in all. See acquireArchiveRead.
+	ArchiveReadsQueued, ArchiveReadQueueNanos atomic.Int64
 	// FamClaimed counts sorted findAndModifys whose document the archive named
 	// inside the fast tier's claim, so neither held nor copied up. See
 	// guardSortedFindAndModify.
@@ -406,15 +414,20 @@ type Stats struct {
 
 // New builds a Router. It does not listen or connect.
 func New(hot, cold *mongo.Client, cfg config.RouterConfig, log *slog.Logger) *Router {
+	var archiveReads chan struct{}
+	if cfg.ArchiveReadConcurrency > 0 {
+		archiveReads = make(chan struct{}, cfg.ArchiveReadConcurrency)
+	}
 	return &Router{
-		cfg:         cfg,
-		hot:         hot,
-		cold:        cold,
-		marks:       watermark.New(cold),
-		checkpoints: checkpoint.New(cold),
-		positions:   checkpoint.NewPositions(cold),
-		indexer:     promote.NewIndexer(hot, cold, log),
-		sessions:    meta.NewSessionRegister(hot),
+		archiveReads: archiveReads,
+		cfg:          cfg,
+		hot:          hot,
+		cold:         cold,
+		marks:        watermark.New(cold),
+		checkpoints:  checkpoint.New(cold),
+		positions:    checkpoint.NewPositions(cold),
+		indexer:      promote.NewIndexer(hot, cold, log),
+		sessions:     meta.NewSessionRegister(hot),
 		copyUps: meta.NewSessionPool(hot, "copyup", copyUpSessions, writeconcern.W1(), func() {
 			log.Warn("could not learn a copy-up session's uid, registering it by id alone",
 				"effect", "another user who opens a session with the same id has its inserts "+

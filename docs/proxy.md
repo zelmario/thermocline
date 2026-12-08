@@ -26,6 +26,30 @@ and each copy-up is a write on both tiers for a document nobody asks for again.
 Set `always` when old records are read in bursts, or `never` to answer every
 such read from the archive.
 
+On an archive that is out of disk, those reads compete with mirroring: the
+feeder reads each document it is about to write, on the same disk. When the
+reads win, mirroring falls behind, and a read that needs the archive fresh
+waits for it, up to `router.archive_wait`, and is then refused.
+`router.archive_read_concurrency` bounds how many application reads the proxy
+sends to the archive at once, so the rest wait in the proxy instead. It is off
+(0) by default. Measured on the Docker test box with the archive held to 1,000
+IOPS, 256 clients and a store's mix of point and range reads:
+
+| `archive_read_concurrency` | ops/s | refused reads | read p99 |
+|---|---|---|---|
+| 0 (two runs) | 3,495 / 3,441 | 3,473 / 3,767 | 2.6 s / 4.4 s |
+| 16 | 3,170 | 16 | 0.61 s |
+| 32 | 3,176 | 1,813 | 0.49 s |
+| 64 | 3,373 | 3,247 | 1.4 s |
+
+So it trades 5 to 9% of throughput at that load for reads that are answered
+instead of refused. It bounds only the application's reads: capping the whole
+connection pool to the archive instead (`maxPoolSize` on `cold.uri`) made
+inserts queue behind them, since an insert asks the archive whether its `_id`
+is taken, and their average went from 35 to 197 ms. The dashboard's
+`archive_reads_queued` and `archive_read_queue_ms` show how often and how long
+reads waited for a slot.
+
 **A write that matched nothing.** This is the dangerous one. An update matching
 no document is reported to the driver as success, so an application updating an
 archived record is told the write happened when nothing did. Here the copy-up is

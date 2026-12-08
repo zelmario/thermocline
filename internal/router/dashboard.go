@@ -198,6 +198,8 @@ func (r *Router) SnapshotAll() Snapshot {
 			"oplog_checks_queried":     r.Stats.OplogChecksQueried.Load(),
 			"oplog_checks_tail":        r.Stats.OplogChecksTail.Load(),
 			"oplog_checks_waited":      r.Stats.OplogChecksWaited.Load(),
+			"archive_reads_queued":     r.Stats.ArchiveReadsQueued.Load(),
+			"archive_read_queue_ms":    r.Stats.ArchiveReadQueueNanos.Load() / 1e6,
 			"fam_claimed":              r.Stats.FamClaimed.Load(),
 			"merged_reads":             r.Stats.MergedReads.Load(),
 			"merge_fallbacks":          r.Stats.MergeFallbacks.Load(),

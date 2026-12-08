@@ -85,6 +85,8 @@ func (r *Router) writeMetrics(ctx context.Context, b *strings.Builder) {
 	counter("oplog_checks_queried_total", "Oplog checks of merged and unwaited reads that read the fast tier's oplog.", snap.Counters["oplog_checks_queried"])
 	counter("oplog_checks_tail_total", "Oplog checks the tracker answered up to where its stream had got, leaving only the entries after that to read from the oplog.", snap.Counters["oplog_checks_tail"])
 	counter("oplog_checks_waited_total", "Oplog checks answered from the tracker's memory after waiting a few milliseconds for its stream to reach the window's end, rather than reading the rest from the fast tier's oplog.", snap.Counters["oplog_checks_waited"])
+	counter("archive_reads_queued_total", "Application reads that waited for a slot under router.archive_read_concurrency before going to the archive.", snap.Counters["archive_reads_queued"])
+	counter("archive_read_queue_ms_total", "Time application reads spent waiting for a slot under router.archive_read_concurrency.", snap.Counters["archive_read_queue_ms"])
 	counter("fam_claimed_total", "Sorted findAndModifys whose document the archive named inside the fast tier's claim, so it was neither held nor copied up.", snap.Counters["fam_claimed"])
 	counter("warmed_for_txn_total", "Documents brought up so a transaction could run against the fast tier alone.", snap.Counters["warmed_for_txn"])
 	counter("read_misses_total", "Point lookups that found the document only in the archive.", snap.Counters["read_misses"])

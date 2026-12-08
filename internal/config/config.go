@@ -187,6 +187,10 @@ type RouterConfig struct {
 	// CopyUpWindow is how close together two misses of one document have to
 	// be for copy_up_reads: repeated to copy it up.
 	CopyUpWindow Duration `yaml:"copy_up_window"`
+	// ArchiveReadConcurrency is how many application reads this router sends
+	// to the archive at once. Zero, the default, is no bound. See
+	// Router.acquireArchiveRead.
+	ArchiveReadConcurrency int `yaml:"archive_read_concurrency"`
 	// ClaimGrace is how much longer than the ordinary claim cache TTL a router
 	// may keep answering from a completeness claim it can no longer re-read,
 	// because the archive is unreachable. Zero, the default, is no grace at all.
@@ -1043,6 +1047,9 @@ func (r RouterConfig) Validate() error {
 	}
 	if r.LiveCache.Enabled && r.LiveCache.MaxBytes <= 0 {
 		return errors.New("router.live_cache.max_bytes must be positive")
+	}
+	if r.ArchiveReadConcurrency < 0 {
+		return errors.New("router.archive_read_concurrency cannot be negative")
 	}
 	if r.CopyUpReads == CopyUpRepeated && r.CopyUpWindow <= 0 {
 		return errors.New("router.copy_up_window must be positive when copy_up_reads is repeated")
