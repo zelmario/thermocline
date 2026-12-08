@@ -45,11 +45,14 @@ with sync_playwright() as p:
     for i, s in enumerate(sweeps, 1):
         mine = [r for r in runs if (r.get("sweep") or {}).get("id") == s]
         last = max(mine, key=lambda r: (r.get("sweep") or {}).get("level", 0))["id"]
+        # Named after the sweep's label, so a file says which arm it shows.
+        label = (mine[0].get("sweep") or {}).get("label") or f"sweep{i}"
+        name = "".join(c if c.isalnum() else "-" for c in label.lower()).strip("-")
         pg.evaluate("([r, s]) => compareFromHistory(r, s)", [last, s])
-        shot(pg, f"{out}/sweep{i}-compare.png")
-        for tab, name in (("overview", "live-metrics"), ("latency", "latency")):
+        shot(pg, f"{out}/{name}-compare.png")
+        for tab, view in (("overview", "live-metrics"), ("latency", "latency")):
             pg.click(f"button[data-dashtab={tab}]")
-            shot(pg, f"{out}/sweep{i}-{name}.png")
+            shot(pg, f"{out}/{name}-{view}.png")
     # The same worker counts of every sweep on the time charts, side by side:
     # Compare Runs draws at most 8 lines, so not every count of two sweeps.
     if len(sweeps) > 1:

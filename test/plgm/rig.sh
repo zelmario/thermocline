@@ -10,6 +10,10 @@
 #   MODE=warm bash test/plgm/rig.sh        fill the fast tier with the last AGE, for KEEPHOT=1
 #   ARM=tc KEEPHOT=1 bash ...              runs on that, not on an empty fast tier
 #   MODE=unshape bash test/plgm/rig.sh     put the limits and priorities back
+#   COLD_CPUS= COLD_MEM= COLD_IOPS= COLD_CACHE= HOT_CPUS= HOT_MEM= HOT_IOPS= MODE=shape ...
+#                                          a limit per tier, for an outgrown archive
+#   COLD_POOL=32 ARM=tc ...                the router at most 32 connections per archive member
+#   ARCHIVE_READS=32 ARM=tc ...            router.archive_read_concurrency: 32
 #
 # The documents are orders of about 1.2KB with an int64 _id that grows with
 # insertion (plgm's sequence key) and a created_at that follows it, so key 1 is
@@ -84,15 +88,27 @@ if [ "$MODE" = shape ]; then
   [ -f "$OUT/unshape.saved" ] || for c in $LIMITED; do
     echo "$c $(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' thermocline-zelmario-$c)"
   done > "$OUT/unshape.saved"
+  # Each tier can have its own: COLD_* for node1 and node2, HOT_* for node3 to
+  # node5, both defaulting to CPUS, MEM and IOPS. An outgrown archive beside a
+  # fast tier that is not is the shape Thermocline is for (OUTGROWN=1 below).
   for c in $LIMITED; do
-    docker update --cpus "$CPUS" --memory "$MEM" --memory-swap "$MEM" "thermocline-zelmario-$c" >/dev/null || { t "shape: docker update $c failed"; exit 3; }
-    iomax "$c" "$IOPS"
+    case $c in node1|node2) cc=${COLD_CPUS:-$CPUS} cm=${COLD_MEM:-$MEM} ci=${COLD_IOPS:-$IOPS};;
+      *) cc=${HOT_CPUS:-$CPUS} cm=${HOT_MEM:-$MEM} ci=${HOT_IOPS:-$IOPS};; esac
+    docker update --cpus "$cc" --memory "$cm" --memory-swap "$cm" "thermocline-zelmario-$c" >/dev/null || { t "shape: docker update $c failed"; exit 3; }
+    iomax "$c" "$ci"
   done
+  # The archive's WiredTiger cache, at run time: a restart would take it back.
+  if [ -n "${COLD_CACHE:-}" ]; then
+    for ip in 172.18.0.3 172.18.0.4; do
+      msh "mongodb://dba:secret@$ip:27017/?authSource=admin&directConnection=true" \
+        "db.adminCommand({setParameter: 1, wiredTigerEngineRuntimeConfig: 'cache_size=$COLD_CACHE'}).ok" >/dev/null
+    done
+  fi
   priorities 2 0.5 2
   for _ in $(seq 60); do
     [ "$(primary "$COLD")" = 172.18.0.3:27017 ] && [ "$(primary "$HOT")" = 172.18.0.5:27017 ] && break; sleep 2
   done
-  t "shape: $LIMITED at $CPUS CPUs, $MEM memory, $IOPS IOPS; primaries cold $(primary "$COLD") hot $(primary "$HOT")"
+  t "shape: archive ${COLD_CPUS:-$CPUS} CPUs ${COLD_MEM:-$MEM} ${COLD_IOPS:-$IOPS} IOPS cache ${COLD_CACHE:-default}; fast tier ${HOT_CPUS:-$CPUS} CPUs ${HOT_MEM:-$MEM} ${HOT_IOPS:-$IOPS} IOPS; primaries cold $(primary "$COLD") hot $(primary "$HOT")"
   exit 0
 fi
 if [ "$MODE" = unshape ]; then
@@ -164,7 +180,20 @@ docker exec "$NODE" bash -c "sed -e 's/bigshop.orders/$DB.orders/' -e 's/_thermo
   -e 's/id: \"bench\"/id: \"plgmbench\"/' -e 's/max_staleness: .*/max_staleness: ${STALE:-0s}/' \
   -e 's/older_than: .*/older_than: $AGE/' -e 's/back: .*/back: $AGE/' \
   -e '/live_cache:/{n;s/enabled: .*/enabled: ${LIVE:-true}/}' /root/dkb/mode-cache.yaml > $CFG"
-stopAll() { docker exec "$NODE" bash -c "for p in \$(pgrep -f '^$X (router|feeder|evictor|warmer) --config $CFG'); do kill \$p; done"; sleep 2; }
+# COLD_POOL caps the router's connections to each archive member, through the
+# URI's maxPoolSize, so archive reads beyond it wait in the router instead of
+# queueing on the archive's disk beside the feeder's. The feeder keeps its own.
+# ARCHIVE_READS sets router.archive_read_concurrency, which bounds only the
+# application's reads of the archive.
+CFGR=$CFG
+if [ -n "${COLD_POOL:-}${ARCHIVE_READS:-}" ]; then
+  CFGR=/root/plgmbench-router.yaml
+  docker exec "$NODE" bash -c "cp $CFG $CFGR"
+  [ -n "${COLD_POOL:-}" ] && docker exec "$NODE" bash -c "sed -i '4s|authSource=admin\"|authSource=admin\&maxPoolSize=$COLD_POOL\"|' $CFGR"
+  [ -n "${ARCHIVE_READS:-}" ] && docker exec "$NODE" bash -c "sed -i 's|^router:\$|router:\n  archive_read_concurrency: $ARCHIVE_READS|' $CFGR"
+  docker exec "$NODE" bash -c "grep -n 'maxPoolSize\|archive_read_concurrency' $CFGR" | tee -a "$OUT/progress.out"
+fi
+stopAll() { docker exec "$NODE" bash -c "for p in \$(pgrep -f '^$X (router|feeder|evictor|warmer) --config /root/plgmbench'); do kill \$p; done"; sleep 2; }
 stopAll
 trap stopAll EXIT
 
@@ -186,7 +215,7 @@ start() { # start the daemons; adopt the namespace on a fresh start
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   docker exec -d "$NODE" bash -c "$X feeder --config $CFG --log-file /root/plgmbench-f.log"
   sleep 3
-  docker exec -d "$NODE" bash -c "$X router --config $CFG --log-file /root/plgmbench-r.log"
+  docker exec -d "$NODE" bash -c "$X router --config $CFGR --log-file /root/plgmbench-r.log"
   for _ in $(seq 30); do msh "$RT" "db.adminCommand({ping: 1}).ok" 2>/dev/null | grep -q 1 && break; sleep 1; done
   if [ "${KEEPHOT:-0}" != 1 ] || [ "$MODE" = warm ]; then
     docker exec "$NODE" $X watermark --config $CFG --ns $DB.orders --complete-from "$t0" >> "$OUT/watermark.out" 2>&1
