@@ -1103,3 +1103,57 @@ func TestShapeThatRepeatsKeepsFilling(t *testing.T) {
 		t.Fatalf("a shape answered every time was rested %d times", got)
 	}
 }
+
+// A filter on _id matches one document at most, and one document has one
+// order. Every member change dropped unsorted lists, these included, so the
+// store's updateOne({_id}) threw away the point read of the order it updated
+// though the stream carried the whole new document: on staging 421,454
+// entries dropped for 481,594 filled.
+func TestPointReadKeepsItsDocumentThroughAnUpdate(t *testing.T) {
+	q, ok := ParseFind("shop.products", raw(t, bson.D{
+		{Key: "find", Value: "products"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "p1"}}},
+		{Key: "limit", Value: int32(1)},
+	}))
+	if !ok {
+		t.Fatal("a point read was not understood")
+	}
+	c := New(1 << 20)
+	c.install(q, []bson.Raw{raw(t, product("p1", "a", 1))}, true, 0)
+	applyAll(c, Change{NS: "shop.products", Op: "update", ID: strVal(t, "p1"), Doc: raw(t, product("p1", "a", 9)),
+		Updated: []string{"price"}, At: bson.Timestamp{T: 5}})
+	got, hit := c.Get(q)
+	if !hit {
+		t.Fatal("an update to the one document a point read holds dropped it")
+	}
+	if p := bson.Raw(got).Lookup("cursor", "firstBatch", "0", "price").Double(); p != 9 {
+		t.Errorf("after the update the point read answers price %v, want 9", p)
+	}
+
+	// Its fill's replay is the other way a change reaches it.
+	f := &inflight{q: q, key: q.entryKey(), p0: bson.Timestamp{T: 10}, buf: []Change{
+		{NS: "shop.products", Op: "update", ID: strVal(t, "p1"), Doc: raw(t, product("p1", "a", 7)),
+			Updated: []string{"price"}, At: bson.Timestamp{T: 11}},
+	}}
+	c2 := New(1 << 20)
+	c2.installAt(f, []bson.Raw{raw(t, product("p1", "a", 1))}, true, 0, time.Time{})
+	got, hit = c2.Get(q)
+	if !hit {
+		t.Fatal("a buffered update to the one document a point read holds dropped it")
+	}
+	if p := bson.Raw(got).Lookup("cursor", "firstBatch", "0", "price").Double(); p != 7 {
+		t.Errorf("after the replayed update the point read answers price %v, want 7", p)
+	}
+
+	// Absent, it is filled by the insert that creates it.
+	c3 := New(1 << 20)
+	c3.install(q, nil, true, 0)
+	applyAll(c3, Change{NS: "shop.products", Op: "insert", ID: strVal(t, "p1"), Doc: raw(t, product("p1", "a", 3)), At: bson.Timestamp{T: 5}})
+	got, hit = c3.Get(q)
+	if !hit {
+		t.Fatal("an insert of the document a point read found missing dropped it")
+	}
+	if g := ids(t, got); fmt.Sprint(g) != "[p1]" {
+		t.Errorf("after the insert the point read answers %v, want [p1]", g)
+	}
+}

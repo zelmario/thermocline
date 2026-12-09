@@ -1581,6 +1581,13 @@ func planOrdered(e *entry, id string, d bson.Raw) bool {
 	if sh.kind != KindFind {
 		return false
 	}
+	// A filter on _id matches one document at most, and one document has one
+	// order. A namespace with a collation is refused before an entry exists.
+	for _, f := range sh.fields {
+		if f == "_id" {
+			return false
+		}
+	}
 	if len(sh.sort) == 0 {
 		return true
 	}
