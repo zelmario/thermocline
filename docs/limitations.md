@@ -1535,9 +1535,12 @@ Part of [Thermocline](../README.md).
   refusals are counted in `thermocline_stale_refusals_total`, which pages the
   same way, and in `refused` beside the completeness refusals; the stale-read
   counter stays at zero. A warning fires earlier, when the lag passes half of
-  `archive_wait`. A deployment seeing them has a feeder
-  that cannot keep up, and the answer is to fix that rather than to raise
-  `archive_wait`, which only trades the stale answer for a slow one.
+  `archive_wait`. A deployment seeing them has a feeder that stalls or one
+  that cannot keep up. Stalls, lag that climbs past the wait and comes back,
+  are what a longer `archive_wait` is for: 15s removed about 5,000 refusals
+  per run at 256 clients on the test box with no loss of throughput
+  (`docs/proxy.md`). A feeder that cannot keep up must be fixed instead, since
+  a longer wait only trades the refusal for a slower one.
 
   **What the runs here actually recorded**, because this paragraph claimed they
   recorded none and one of them did not. The 691-round pilot soak: none. The

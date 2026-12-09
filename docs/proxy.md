@@ -65,6 +65,31 @@ p95 at 256 clients, refusals over the whole run):
 
 Watch `thermocline_refused_total` first. If it stays near zero, leave the bound off.
 
+When the refusals come in bursts, the wait is the setting to look at. On
+Hetzner at 256 clients on a 1,000 IOPS archive, the feeder kept up on average
+but stalled for about ten seconds every 40 to 60 seconds, when the archive
+flushed to disk.
+Mirroring lag then reaches 12 to 16 seconds, past the 5 second default of
+`router.archive_wait`, and every read that needs the archive in that window is
+refused. Raising the wait lets those reads ride the stall out. Measured on the
+Docker test box, 20 million orders, the archive held to 2 CPUs, 3 GB and 1,000
+IOPS, the fast tier holding the last 180 days, 150 seconds per run,
+alternating:
+
+| `archive_wait` | refused at 256 | ops/s at 256 | update p99 | insert p99 | refused at 128 |
+|---|---|---|---|---|---|
+| 5s (three runs) | 4,537 / 5,372 / 5,398 | 4,251 / 4,400 / 4,284 | 639 to 787 ms | 678 to 936 ms | 0 / 44 / 86 |
+| 15s (three runs) | 1 / 0 / 1 | 4,276 / 4,272 / 4,367 | 436 to 474 ms | 407 to 596 ms | 1 / 0 / 1 |
+
+Throughput did not change, the refusals went from about 0.4% of commands to
+none, and the write p99 dropped by about a third. The read p99 stayed between
+1.4 and 3.4 seconds either way. The cost is the worst case: a read that cannot
+be answered fresh fails after 15 seconds instead of 5, so set it below your
+driver's and application's timeouts. A wait helps only with stalls. A feeder
+that falls behind and stays behind is refused just the same after a longer
+wait, and `thermocline_mirroring_lag_seconds` tells the two apart: stalls come
+back down, a feeder that cannot keep up only climbs.
+
 When the archive's disk is the limit, the archive primary serves both the
 feeder's writes and every archive read. `router.archive_reads_from: secondary`
 sends point reads (`_id` equality) that need the archive to its secondaries

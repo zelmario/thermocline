@@ -301,6 +301,13 @@ router:
   #               contradicted its own acknowledged writes.
   freshness: strict
 
+  # How long such a read waits for mirroring before freshness decides. A
+  # feeder that keeps up on average can still stall for ten seconds when the
+  # archive flushes to a slow disk; 15s rode those stalls out on the Docker
+  # test box with no loss of throughput (see docs/proxy.md). A feeder that is
+  # behind for good is not helped by any wait.
+  # archive_wait: 5s
+
   # How long a copied-up document is protected from the evictor.
   residency: 30d
 
