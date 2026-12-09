@@ -236,6 +236,7 @@ router:
   copy_up_reads: ${COPYUP:-repeated}
   archive_read_concurrency: ${ARCHIVE_READS:-0}
   privileges_ttl: ${PRIV_TTL:-1s}
+  archive_reads_from: ${ARCHIVE_FROM:-primary}
   live_cache:
     enabled: $LIVEB
     max_staleness: ${STALE:-0s}
@@ -244,7 +245,7 @@ EOF
 
 start() {
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  setsid nohup $X feeder --config $CFG --log-file "$OUT/feeder.log" ${FEEDER_PPROF:+--pprof $FEEDER_PPROF} >/dev/null 2>&1 < /dev/null &
+  setsid nohup $X feeder --config $CFG --log-file "$OUT/feeder.log" ${FEEDER_PPROF:+--pprof $FEEDER_PPROF} ${FEEDER_V:+-v} >/dev/null 2>&1 < /dev/null &
   sleep 3
   setsid nohup $X router --config $CFG --log-file "$OUT/router.log" >/dev/null 2>&1 < /dev/null &
   for _ in $(seq 60); do msh "$RT" "db.adminCommand({ping: 1}).ok" 2>/dev/null | grep -q 1 && break; sleep 1; done
