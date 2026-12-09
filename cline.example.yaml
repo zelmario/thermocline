@@ -360,6 +360,16 @@ router:
   #
   # privileges_ttl: 1s
 
+  # Where point reads (_id equality) that need the archive go. primary is the
+  # default. secondary sends them to an archive secondary with afterClusterTime
+  # set to the moment the proxy read the mirroring position, so the answer is
+  # the one the primary would give; a secondary that has not caught up within
+  # archive_wait sends the read back to the primary. Use it when the archive
+  # primary's disk is the limit: on a 1,000 IOPS archive it took 256 clients
+  # from 4,271 to 7,367 ops/s.
+  #
+  # archive_reads_from: primary
+
   # Answer, rather than refuse, a pipeline that the archive has to answer and
   # that also reads a collection nothing here tiers.
   #

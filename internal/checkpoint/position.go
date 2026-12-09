@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/zelmario/thermocline/internal/meta"
@@ -201,6 +202,44 @@ func (p *Positions) At(ctx context.Context, id string) (PositionRecord, bool, er
 		return PositionRecord{}, false, fmt.Errorf("read position %q: %w", id, err)
 	}
 	return rec, !rec.At.IsZero() || rec.TS.T != 0, nil
+}
+
+// AtTime is At, also returning the archive's operationTime for the read: the
+// optime of the newest write the archive's primary had applied when it
+// answered. The feeder publishes a position only after the flush it covers has
+// committed, so every write mirrored up to that position is at or before this
+// time, and a read of the archive with afterClusterTime set to it sees them
+// all on whichever member serves it. Zero when the reply carried none.
+func (p *Positions) AtTime(ctx context.Context, id string) (PositionRecord, bool, bson.Timestamp, error) {
+	raw, err := p.coll.Database().RunCommand(ctx, bson.D{
+		{Key: "find", Value: p.coll.Name()},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: id}}},
+		{Key: "limit", Value: int32(1)},
+		{Key: "singleBatch", Value: true},
+	}, options.RunCmd().SetReadPreference(readpref.Primary())).Raw()
+	if err != nil {
+		return PositionRecord{}, false, bson.Timestamp{}, fmt.Errorf("read position %q: %w", id, err)
+	}
+	var at bson.Timestamp
+	if t, i, ok := raw.Lookup("operationTime").TimestampOK(); ok {
+		at = bson.Timestamp{T: t, I: i}
+	}
+	batch, ok := raw.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		return PositionRecord{}, false, at, fmt.Errorf("read position %q: no cursor in the reply", id)
+	}
+	vals, err := batch.Values()
+	if err != nil {
+		return PositionRecord{}, false, at, fmt.Errorf("read position %q: %w", id, err)
+	}
+	if len(vals) == 0 {
+		return PositionRecord{}, false, at, nil
+	}
+	var rec PositionRecord
+	if err := vals[0].Unmarshal(&rec); err != nil {
+		return PositionRecord{}, false, at, fmt.Errorf("read position %q: %w", id, err)
+	}
+	return rec, !rec.At.IsZero() || rec.TS.T != 0, at, nil
 }
 
 // Liveness decides whether the feeder is still publishing, by watching the

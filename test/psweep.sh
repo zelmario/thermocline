@@ -76,7 +76,7 @@ SUITES=${SUITES:-"testchange@3 testfuzz testchange@1 testrouter testquery
         testall testnotice testtxn testedge testsingle testddl testecho
         testconcerns testmerge testtypes testauthterm testauth
         testreadprefterm testexplain testreadpref testdaemonmetrics testbulk
-        testpool testupsert testrun testretry testadopt"}
+        testpool testupsert testrun testretry testadopt testsecread"}
 
 # CACHE=1 runs the whole sweep with the query cache on.
 #
@@ -133,9 +133,20 @@ fi
 # runs. The partition is a property of the repository, so it is checked where
 # the repository is, by hostsweep.sh and by `make check`.
 
+# Suites that change a member every other suite shares, and so must run with
+# nothing else running. testsecread holds an archive secondary with fsyncLock:
+# run beside testfresh on 2026-12-09, it left testfresh's createIndexes waiting
+# on that member's commit quorum vote for 19 minutes, until the sweep timed out.
+# They run last, one at a time, on worker 0.
+SOLO_SUITES=${SOLO_SUITES:-"testsecread"}
+PAR=""; SOLO=""
+for s in $SUITES; do
+  case " $SOLO_SUITES " in *" ${s%@*} "*) SOLO="$SOLO $s" ;; *) PAR="$PAR $s" ;; esac
+done
+
 rm -rf "$OUT"; mkdir -p "$OUT"
-printf '%s\n' $SUITES > "$OUT/queue"
-TOTAL=$(wc -l < "$OUT/queue")
+printf '%s\n' $PAR > "$OUT/queue"
+TOTAL=$(echo $PAR $SOLO | wc -w)
 : > "$OUT/summary.txt"
 START=$(date +%s)
 
@@ -270,6 +281,10 @@ worker() {
 echo "psweep: $TOTAL suites across $WORKERS workers" | tee -a "$OUT/summary.txt"
 for n in $(seq 0 $((WORKERS - 1))); do worker "$n" & done
 wait
+if [ -n "$SOLO" ]; then
+  printf '%s\n' $SOLO > "$OUT/queue"
+  worker 0
+fi
 
 MINS=$(( ($(date +%s) - START) / 60 ))
 {

@@ -135,7 +135,7 @@ func (r *Router) windowCheckable(ctx context.Context, from, until bson.Timestamp
 func (c *conn) pointReadInParallel(ctx context.Context, msg *wire.Message, db, coll string, id bson.RawValue,
 	rewritten bson.D, batchSize int, budget time.Duration, count bool) (*wire.Message, bool) {
 	ns := db + "." + coll
-	from, until, ok := c.r.pointWindow(ctx)
+	from, until, archiveAt, ok := c.r.pointWindowAt(ctx)
 	if !ok {
 		c.r.Stats.PointWaitNoWindow.Add(1)
 		return nil, false
@@ -148,12 +148,31 @@ func (c *conn) pointReadInParallel(ctx context.Context, msg *wire.Message, db, c
 		fresh <- ok
 	}()
 	ta := time.Now()
-	cur, err := c.r.cold.Database(db).RunCommandCursor(ctx, withRemainingTime(rewritten, budget, 0))
+	run, opts, secondary := c.r.archivePointCommand(withRemainingTime(rewritten, budget, 0), archiveAt)
+	rctx := ctx
+	if secondary {
+		// A secondary behind waits in afterClusterTime, and the read must not
+		// wait there longer than it would have waited for mirroring.
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithTimeout(ctx, c.r.cfg.ArchiveWait.D())
+		defer cancel()
+	}
+	cur, err := c.r.cold.Database(db).RunCommandCursor(rctx, run, opts)
 	var batch bson.A
 	more := false
 	if err == nil {
-		batch, more, err = readBatch(ctx, cur, batchSize)
-		_ = cur.Close(ctx)
+		batch, more, err = readBatch(rctx, cur, batchSize)
+		_ = cur.Close(rctx)
+	}
+	if secondary {
+		if err != nil {
+			// A secondary that could not answer in time, or at all: the read
+			// goes the way it always did, after waiting for mirroring, on the
+			// primary.
+			c.r.Stats.ArchiveSecondaryFallbacks.Add(1)
+		} else {
+			c.r.Stats.ArchiveSecondaryReads.Add(1)
+		}
 	}
 	c.r.Metrics.RecordStage(stagePointArchive, time.Since(ta))
 	cleared := <-fresh
@@ -221,18 +240,61 @@ func (r *Router) noDeletePending(ctx context.Context, ns string, id bson.RawValu
 // mirrored up to from is in what the archive then returns. ok false means a
 // point read cannot be checked and waits.
 func (r *Router) pointWindow(ctx context.Context) (from, until bson.Timestamp, ok bool) {
+	from, until, _, ok = r.pointWindowAt(ctx)
+	return from, until, ok
+}
+
+// pointWindowAt is pointWindow, also returning the archive's time when the
+// position was read: a member of the archive that has applied up to it holds
+// everything mirrored up to from.
+func (r *Router) pointWindowAt(ctx context.Context) (from, until, archiveAt bson.Timestamp, ok bool) {
 	if r.cfg.ArchiveWait.D() <= 0 || r.cfg.FeederID == "" {
-		return from, until, false
+		return from, until, archiveAt, false
 	}
 	got := r.recentPosition(ctx)
 	if !got.known || got.ts.IsZero() {
-		return from, until, false
+		return from, until, archiveAt, false
 	}
 	until = checkpoint.UnpackTS(r.seenOpTime.Load())
 	if until.IsZero() {
-		return from, until, false
+		return from, until, archiveAt, false
 	}
-	return got.ts, until, true
+	return got.ts, until, got.archiveAt, true
+}
+
+// archivePointCommand is how a point read of the archive is sent: as it is,
+// to the primary, or with router.archive_reads_from: secondary to a secondary
+// that has applied the archive up to archiveAt.
+//
+// On an archive whose disk is the limit, the primary serves the application's
+// reads of old documents and every write mirroring makes, one flush at a time.
+// Measured on Hetzner on 2026-12-08 with the archive at 1,000 IOPS: about eight
+// router reads in flight against the feeder's one flush, the feeder 43 to 69
+// seconds behind, and 13,804 to 19,204 reads refused as not fresh in one sweep.
+// The two secondaries have their own disks and sat idle but for replication.
+//
+// afterClusterTime makes the member wait until it has applied the archive up
+// to archiveAt before it answers, which holds everything the feeder mirrored up
+// to the position read with it: the position is published after its flush
+// commits. A read that names its own read concern, or that is in a
+// transaction, keeps going to the primary as it is.
+func (r *Router) archivePointCommand(cmd bson.D, archiveAt bson.Timestamp) (bson.D, *options.RunCmdOptionsBuilder, bool) {
+	if r.cfg.ArchiveReadsFrom != "secondary" || archiveAt.T == 0 {
+		return cmd, nil, false
+	}
+	for _, e := range cmd {
+		switch e.Key {
+		case "readConcern", "txnNumber", "startTransaction", "autocommit":
+			return cmd, nil, false
+		}
+	}
+	out := make(bson.D, 0, len(cmd)+1)
+	out = append(out, cmd...)
+	out = append(out, bson.E{Key: "readConcern", Value: bson.D{
+		{Key: "level", Value: "local"},
+		{Key: "afterClusterTime", Value: archiveAt},
+	}})
+	return out, options.RunCmd().SetReadPreference(readpref.SecondaryPreferred()), true
 }
 
 // noDeletePendingIn is noDeletePending for a window already read.

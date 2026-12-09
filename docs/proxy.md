@@ -65,6 +65,35 @@ p95 at 256 clients, refusals over the whole run):
 
 Watch `thermocline_refused_total` first. If it stays near zero, leave the bound off.
 
+When the archive's disk is the limit, the archive primary serves both the
+feeder's writes and every archive read. `router.archive_reads_from: secondary`
+sends point reads (`_id` equality) that need the archive to its secondaries
+instead. The proxy reads the mirroring position from the archive primary, keeps
+that reply's `operationTime`, and sends the read with `readConcern: {level:
+"local", afterClusterTime: <that time>}`. A secondary answers only once it has
+applied everything up to the position the proxy judged freshness against, so
+the answer is the one the primary would have given. A secondary that has not
+caught up within `router.archive_wait`, or any error, sends the read back to
+the primary, counted in `thermocline_archive_secondary_fallbacks_total`. Reads
+inside a transaction or carrying their own read concern stay on the primary.
+
+Measured on Hetzner with 40 million orders, the archive capped to a 1 GB cache
+and 1,000 IOPS, and the store mix from 16 to 256 clients (ops/s, p95 in
+parentheses, refusals over the whole run):
+
+| `archive_reads_from` | 16 | 32 | 64 | 128 | 256 | refused |
+|---|---|---|---|---|---|---|
+| primary | 2,794 (15) | 3,291 (60) | 3,572 (78) | 4,367 (79) | 4,271 (92 ms) | 31,961 |
+| secondary | 3,649 (12) | 4,700 (24) | 5,257 (68) | 5,342 (104) | 7,367 (199 ms) | 91,884 |
+
+The secondaries answered 649,185 point reads and sent 97 back to the primary.
+At 256 clients that is 72% more operations, and a p95 twice as high. More
+throughput is also more writes for the feeder to mirror, so more reads found
+mirroring behind and were refused: 1.9% of commands against 1.0%. A first run
+with secondaries stopped at 128 clients, when the load generator's own setup
+read was refused and it gave up. It is off (`primary`) by default. Turn it on
+when the archive primary's disk is the limit and the secondaries have room.
+
 **A write that matched nothing.** This is the dangerous one. An update matching
 no document is reported to the driver as success, so an application updating an
 archived record is told the write happened when nothing did. Here the copy-up is

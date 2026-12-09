@@ -326,6 +326,8 @@ feeder:
     - "shop.tdmet"
     # testretry.sh
     - "shop.tretry"
+    # testsecread.sh
+    - "shop.tsecread"
     # testpool.sh
     - "shop.tpool"
     # testfailover.sh. tfocu is deliberately not here: it is the untiered
@@ -620,3 +622,8 @@ router:
   # a read that never gives its slot back hangs the suites rather than a
   # deployment. The default is no bound.
   archive_read_concurrency: 4
+  # Every suite's point reads of archived documents go to the archive's
+  # secondaries, so a read that sees a secondary before it has applied what
+  # mirroring published shows up as a wrong answer somewhere. testsecread
+  # checks that case on purpose. The default is the primary.
+  archive_reads_from: secondary

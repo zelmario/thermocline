@@ -201,6 +201,13 @@ type RouterConfig struct {
 	// mongos holds the same answer for userCacheInvalidationIntervalSecs, 30
 	// seconds by default.
 	PrivilegesTTL Duration `yaml:"privileges_ttl"`
+	// ArchiveReadsFrom is where an application's read of one archived
+	// document by _id is sent: "primary", the default, or "secondary", which
+	// sends it to a secondary of the archive with afterClusterTime set to the
+	// archive's time when mirroring's position was last read, so the member
+	// that answers has applied every write that position covers. The primary
+	// is then left to mirroring. See Router.pointReadInParallel.
+	ArchiveReadsFrom string `yaml:"archive_reads_from"`
 	// ClaimGrace is how much longer than the ordinary claim cache TTL a router
 	// may keep answering from a completeness claim it can no longer re-read,
 	// because the archive is unreachable. Zero, the default, is no grace at all.
@@ -1036,6 +1043,11 @@ func (r RouterConfig) Validate() error {
 	// it stands, deleted documents included, nothing is refused and nothing is
 	// counted as stale, so ThermoclineStaleRead cannot fire. Accepted as zero
 	// with permissive, which says that out loud.
+	switch r.ArchiveReadsFrom {
+	case "", "primary", "secondary":
+	default:
+		return fmt.Errorf("router.archive_reads_from must be primary or secondary, got %q", r.ArchiveReadsFrom)
+	}
 	if r.PrivilegesTTL < 0 {
 		return fmt.Errorf("router.privileges_ttl must not be negative, got %s", r.PrivilegesTTL.D())
 	}

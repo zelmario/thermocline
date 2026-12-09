@@ -144,6 +144,10 @@ type reading struct {
 	at    time.Time      // the feeder's position, by the feeder's clock
 	ts    bson.Timestamp // and as a cluster time, when it published one
 	known bool
+	// archiveAt is the archive's operationTime when the position was read,
+	// at or after every write mirrored up to ts. Zero when unknown. See
+	// checkpoint.Positions.AtTime.
+	archiveAt bson.Timestamp
 	// everyMS is the cadence the feeder promised, which is what this side
 	// paces itself against. Zero until a position has been read.
 	everyMS int64
@@ -339,7 +343,7 @@ func (r *Router) readPosition(ctx context.Context) reading {
 	// that publishes no position.
 	var got reading
 	mine, mineKnown := r.archiveSkew(ctx)
-	rec, ok, err := r.positions.At(ctx, r.cfg.FeederID)
+	rec, ok, archiveAt, err := r.positions.AtTime(ctx, r.cfg.FeederID)
 	var alive bool
 	var quiet time.Duration
 	if err == nil && ok {
@@ -362,6 +366,7 @@ func (r *Router) readPosition(ctx context.Context) reading {
 	// read answers at once as before.
 	case err == nil && ok && (alive || quiet <= r.cfg.ArchiveWait.D()):
 		got.at, got.ts, got.known, got.everyMS = rec.At, rec.TS, true, rec.EveryMS
+		got.archiveAt = archiveAt
 		got.skew, got.skewKnown = rec.Skew()
 	case err == nil && ok:
 		// A position that exists and has stopped moving is evidence, not an

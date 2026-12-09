@@ -342,6 +342,10 @@ type Stats struct {
 	// PrivilegesRemembered counts guarded writes judged on privileges asked
 	// for less than router.privileges_ttl before, without a round trip.
 	PrivilegesRemembered atomic.Int64
+	// ArchiveSecondaryReads counts point reads answered by a secondary of the
+	// archive, and ArchiveSecondaryFallbacks those a secondary could not
+	// answer, which went to the primary instead. See archivePointCommand.
+	ArchiveSecondaryReads, ArchiveSecondaryFallbacks atomic.Int64
 	// FamClaimed counts sorted findAndModifys whose document the archive named
 	// inside the fast tier's claim, so neither held nor copied up. See
 	// guardSortedFindAndModify.
