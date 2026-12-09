@@ -78,20 +78,25 @@ the primary, counted in `thermocline_archive_secondary_fallbacks_total`. Reads
 inside a transaction or carrying their own read concern stay on the primary.
 
 Measured on Hetzner with 40 million orders, the archive capped to a 1 GB cache
-and 1,000 IOPS, and the store mix from 16 to 256 clients (ops/s, p95 in
-parentheses, refusals over the whole run):
+and 1,000 IOPS, and the store mix from 16 to 256 clients, two runs each (ops/s,
+p95 in parentheses, refusals over the whole run):
 
 | `archive_reads_from` | 16 | 32 | 64 | 128 | 256 | refused |
 |---|---|---|---|---|---|---|
 | primary | 2,794 (15) | 3,291 (60) | 3,572 (78) | 4,367 (79) | 4,271 (92 ms) | 31,961 |
+| primary | 2,852 (17) | 3,263 (61) | 3,641 (78) | 4,081 (89) | 4,585 (88 ms) | 16,468 |
 | secondary | 3,649 (12) | 4,700 (24) | 5,257 (68) | 5,342 (104) | 7,367 (199 ms) | 91,884 |
+| secondary | 4,208 (12) | 4,862 (25) | 5,470 (66) | 5,494 (101) | 5,961 (206 ms) | 44,649 |
 
-The secondaries answered 649,185 point reads and sent 97 back to the primary.
-At 256 clients that is 72% more operations, and a p95 twice as high. More
-throughput is also more writes for the feeder to mirror, so more reads found
-mirroring behind and were refused: 1.9% of commands against 1.0%. A first run
-with secondaries stopped at 128 clients, when the load generator's own setup
-read was refused and it gave up. It is off (`primary`) by default. Turn it on
+The secondaries answered 649,185 and 673,380 point reads and sent 97 and 421
+back to the primary. That is 30 to 72% more operations at 256 clients, 43 to
+50% at 32 and 64, and a p95 at 256 twice as high. More throughput is also more
+writes for the feeder to mirror, so more reads found mirroring behind and were
+refused: about 1.0 to 1.9% of commands against 0.5 to 1.0%. The feeder itself
+spent less per document, 1.0 ms of archive time against 1.3 ms, since its
+prefetch no longer competed with the reads; its commits waited a little longer
+on busier secondaries. A first run with secondaries stopped at 128 clients,
+when the load generator's own setup read was refused and it gave up. It is off (`primary`) by default. Turn it on
 when the archive primary's disk is the limit and the secondaries have room.
 
 **A write that matched nothing.** This is the dangerous one. An update matching

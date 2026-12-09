@@ -365,8 +365,8 @@ router:
   # set to the moment the proxy read the mirroring position, so the answer is
   # the one the primary would give; a secondary that has not caught up within
   # archive_wait sends the read back to the primary. Use it when the archive
-  # primary's disk is the limit: on a 1,000 IOPS archive it took 256 clients
-  # from 4,271 to 7,367 ops/s.
+  # primary's disk is the limit: on a 1,000 IOPS archive it gave 256 clients
+  # 30 to 72% more ops/s, at twice the p95.
   #
   # archive_reads_from: primary
 
