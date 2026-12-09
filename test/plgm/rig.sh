@@ -14,13 +14,18 @@
 #                                          a limit per tier, for an outgrown archive
 #   COLD_POOL=32 ARM=tc ...                the router at most 32 connections per archive member
 #   ARCHIVE_READS=32 ARM=tc ...            router.archive_read_concurrency: 32
+#   ARCHIVE_WAIT=15s ARM=tc ...            router.archive_wait: 15s
+#   DIST=recent RECENT=95 RECENT_WINDOW=30d ...
+#                                          plgm v7.5.0's recent pattern: 95% of finds and
+#                                          updates reach the last 30 days, the rest uniform
 #
 # The documents are orders of about 1.2KB with an int64 _id that grows with
 # insertion (plgm's sequence key) and a created_at that follows it, so key 1 is
 # three years old and the newest key is now. Finds and updates pick an _id by
-# plgm's access pattern: latest (YCSB's, the newest key the hottest) or
-# uniform as the control. Every operation is a point read or write by _id,
-# which is how an application reads an order it knows.
+# plgm's access pattern: latest (YCSB's, the newest key the hottest), recent
+# (a fixed share in a recent window), or uniform as the control. Every
+# operation is a point read or write by _id, which is how an application reads
+# an order it knows.
 #
 # rsCold plays the existing cluster; rsHot is the fast tier added beside it.
 # MODE=shape gives every data-bearing member of both sets the same CPU quota,
@@ -33,7 +38,7 @@
 # Every run first removes what earlier runs inserted and Thermocline's state,
 # and empties the fast tier, unless KEEPHOT=1. Results in $OUT.
 #
-# Needs on the box: ~/plgm/plgm (built from the v7.4.0 tag), mongosh in node0,
+# Needs on the box: ~/plgm/plgm (built from the v7.4.0 tag, v7.5.0 for recent), mongosh in node0,
 # bin/cline installed in node0.
 set -u
 cd "$(dirname "$0")"
@@ -46,6 +51,8 @@ RECORDS=${RECORDS:-20000000}
 WORKERS=${WORKERS:-8 16 32 64}
 SECS=${SECS:-180}
 DIST=${DIST:-latest}
+RECENT=${RECENT:-95}
+RECENT_WINDOW=${RECENT_WINDOW:-30d}
 AGE=${AGE:-180d}
 CPUS=${CPUS:-2}
 MEM=${MEM:-4g}
@@ -152,6 +159,7 @@ concurrency: $1
 duration: "${2}s"
 access_pattern:
   kind: $DIST
+$([ "$DIST" = recent ] && printf '  recent_window: %s\n  recent_traffic_percent: %s\n' "$RECENT_WINDOW" "$RECENT")
 find_percent: 85
 update_percent: 10
 insert_percent: 5
@@ -186,12 +194,13 @@ docker exec "$NODE" bash -c "sed -e 's/bigshop.orders/$DB.orders/' -e 's/_thermo
 # ARCHIVE_READS sets router.archive_read_concurrency, which bounds only the
 # application's reads of the archive.
 CFGR=$CFG
-if [ -n "${COLD_POOL:-}${ARCHIVE_READS:-}" ]; then
+if [ -n "${COLD_POOL:-}${ARCHIVE_READS:-}${ARCHIVE_WAIT:-}" ]; then
   CFGR=/root/plgmbench-router.yaml
   docker exec "$NODE" bash -c "cp $CFG $CFGR"
   [ -n "${COLD_POOL:-}" ] && docker exec "$NODE" bash -c "sed -i '4s|authSource=admin\"|authSource=admin\&maxPoolSize=$COLD_POOL\"|' $CFGR"
   [ -n "${ARCHIVE_READS:-}" ] && docker exec "$NODE" bash -c "sed -i 's|^router:\$|router:\n  archive_read_concurrency: $ARCHIVE_READS|' $CFGR"
-  docker exec "$NODE" bash -c "grep -n 'maxPoolSize\|archive_read_concurrency' $CFGR" | tee -a "$OUT/progress.out"
+  [ -n "${ARCHIVE_WAIT:-}" ] && docker exec "$NODE" bash -c "sed -i 's|^router:\$|router:\n  archive_wait: $ARCHIVE_WAIT|' $CFGR"
+  docker exec "$NODE" bash -c "grep -n 'maxPoolSize\|archive_read_concurrency\|archive_wait' $CFGR" | tee -a "$OUT/progress.out"
 fi
 stopAll() { docker exec "$NODE" bash -c "for p in \$(pgrep -f '^$X (router|feeder|evictor|warmer) --config /root/plgmbench'); do kill \$p; done"; sleep 2; }
 stopAll
@@ -224,9 +233,10 @@ start() { # start the daemons; adopt the namespace on a fresh start
   # plgm opens with a read of the key range, which the router answers from the
   # archive only once mirroring has caught up. A reset that deleted the last
   # run's inserts from the fast tier leaves the feeder that many deletes
-  # behind, and the read was refused at five seconds.
+  # behind, and the read was refused at five seconds. Both ends: the newest
+  # key the fast tier answers alone, the oldest only the archive holds.
   for _ in $(seq 120); do
-    msh "$RT" "print(db.getSiblingDB('$DB').orders.find({}, {_id: 1}).sort({_id: -1}).limit(1).toArray().length)" 2>/dev/null | grep -qx 1 && return
+    msh "$RT" "const c = db.getSiblingDB('$DB').orders; print(c.find({}, {_id: 1}).sort({_id: -1}).limit(1).toArray().length + c.find({}, {_id: 1}).sort({_id: 1}).limit(1).toArray().length)" 2>/dev/null | grep -qx 2 && return
     sleep 5
   done
   t "start: the router still refuses a read of the key range after ten minutes"
@@ -260,7 +270,7 @@ if [ "$ARM" = tc ]; then
   t "tc: adopted, fast tier $([ "${KEEPHOT:-0}" = 1 ] && echo "kept, $HOTN orders" || echo empty), AGE $AGE"
 fi
 for w in $WORKERS; do
-  L="$ARM${KEEPHOT:+-hot}-$DIST-w$w"
+  L="$ARM${KEEPHOT:+-hot}-$DIST$([ "$DIST" = recent ] && echo "$RECENT")-w$w"
   if [ "$ARM" = tc ]; then plgmcfg "$w" "$SECS" "$URI" 0; else coldcfg "$w" "$SECS" "$URI" 0; fi > "$OUT/$L.yaml"
   r0=$(ioreads node1); h0=$(ioreads node3); c0=$(cpuns node1); hc0=$(cpuns node3); n0=$(cpuns node0)
   "$PLGM" "$OUT/$L.yaml" > "$OUT/$L.out" 2>&1
