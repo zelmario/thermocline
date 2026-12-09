@@ -1,6 +1,7 @@
 package livecache
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -1155,5 +1156,70 @@ func TestPointReadKeepsItsDocumentThroughAnUpdate(t *testing.T) {
 	}
 	if g := ids(t, got); fmt.Sprint(g) != "[p1]" {
 		t.Errorf("after the insert the point read answers %v, want [p1]", g)
+	}
+}
+
+// A read of one _id that the fast tier holds is answered by the fast tier
+// alone, archive or not, and every change to that document reaches the
+// stream, so its entry is kept as an untiered one is. One the fast tier did
+// not hold rests on the archive and is asked for again after tieredTTL.
+func TestPointReadTheFastTierHoldsDoesNotExpire(t *testing.T) {
+	q, ok := ParseFind("shop.products", raw(t, bson.D{
+		{Key: "find", Value: "products"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "p1"}}},
+		{Key: "limit", Value: int32(1)},
+	}))
+	if !ok {
+		t.Fatal("a point read was not understood")
+	}
+	for _, held := range []bool{true, false} {
+		c := New(1 << 20)
+		c.Tiers(func(string) bool { return true }, nil, nil)
+		t0 := time.Unix(1_000_000, 0)
+		clock := t0
+		c.now = func() time.Time { return clock }
+		f := &inflight{q: q, key: q.entryKey(), p0: bson.Timestamp{T: 10}}
+		var r fillResult
+		if held {
+			r = c.proveFill(context.Background(), fillResult{f: f}, nil, []bson.Raw{raw(t, product("p1", "a", 1))}, 1)
+		} else {
+			// What mergeFill returns when the archive answered it.
+			f.merged = true
+			r = fillResult{f: f, docs: []bson.Raw{raw(t, product("p1", "a", 1))}, complete: true, ok: true}
+		}
+		if !r.ok || r.unproven {
+			t.Fatalf("held=%v: the fill was not taken", held)
+		}
+		c.installAt(f, r.docs, r.complete, r.n, r.until)
+		clock = t0.Add(tieredTTL + time.Millisecond)
+		if _, hit := c.Get(q); hit != held {
+			t.Errorf("held=%v: served=%v past tieredTTL", held, hit)
+		}
+	}
+
+	// With another field beside the _id, an update can leave the document in
+	// the fast tier and out of the answer, and then the archive decides.
+	q2, ok := ParseFind("shop.products", raw(t, bson.D{
+		{Key: "find", Value: "products"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "p1"}, {Key: "category", Value: "a"}}},
+		{Key: "limit", Value: int32(1)},
+	}))
+	if !ok {
+		t.Fatal("a point read with a second field was not understood")
+	}
+	c := New(1 << 20)
+	c.Tiers(func(string) bool { return true }, nil, nil)
+	t0 := time.Unix(1_000_000, 0)
+	clock := t0
+	c.now = func() time.Time { return clock }
+	f := &inflight{q: q2, key: q2.entryKey(), p0: bson.Timestamp{T: 10}}
+	r := c.proveFill(context.Background(), fillResult{f: f}, nil, []bson.Raw{raw(t, product("p1", "a", 1))}, 1)
+	c.installAt(f, r.docs, r.complete, r.n, r.until)
+	if _, hit := c.Get(q2); !hit {
+		t.Fatal("_id and category: not served when filled")
+	}
+	clock = t0.Add(tieredTTL + time.Millisecond)
+	if _, hit := c.Get(q2); hit {
+		t.Error("_id and category: served past tieredTTL")
 	}
 }

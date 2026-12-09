@@ -47,9 +47,11 @@ const fillTimeout = 10 * time.Second
 type inflight struct {
 	// merged: the fill took the archive's head as well. See Position.
 	merged bool
-	q      Query
-	key    string
-	p0     bson.Timestamp
+	// held: a read of one _id alone that the fast tier holds. See proveFill.
+	held bool
+	q    Query
+	key  string
+	p0   bson.Timestamp
 	// point is the namespace and _id of a fill whose query names one _id,
 	// "" for any other. Only changes to that document can change its answer.
 	// See fillState.keep.
@@ -432,7 +434,18 @@ func (c *Cache) proveFill(ctx context.Context, out fillResult, filter bson.D, do
 		// One document at most, and the fast tier holding it is the whole
 		// answer, which is how the router answers it too. Not holding it says
 		// nothing: the archive may, and the merge asks it.
+		//
+		// Held, a filter of that _id alone never needs the archive again: every
+		// change to the document is a fast tier write the stream carries, and
+		// its eviction is a delete, which drops the entry. So it is kept as an
+		// untiered entry is, not asked again every tieredTTL. On plgm's reads
+		// by _id, 95% of them in the last 30 days, every entry expired, 33,166
+		// of 33,166 drops, and the cache read the fast tier about once for every
+		// read it answered. A filter with more than the _id can stop matching
+		// while the fast tier still holds the document, and then the archive
+		// decides again, so it keeps the TTL.
 		if len(docs) > 0 {
+			out.f.held = len(q.Eq) == 1 && len(q.Ranges) == 0 && len(q.In) == 0
 			out.docs, out.complete, out.ok = docs, true, true
 			return out
 		}
@@ -549,6 +562,9 @@ func (c *Cache) installAt(f *inflight, docs []bson.Raw, complete bool, n int64, 
 	e := c.installLocked(f.q, docs, complete, n)
 	if e == nil {
 		return
+	}
+	if f.held {
+		e.expires = time.Time{}
 	}
 	if !until.IsZero() && (e.expires.IsZero() || until.Before(e.expires)) {
 		e.expires = until

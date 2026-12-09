@@ -17,7 +17,8 @@
 #   ARCHIVE_WAIT=15s ARM=tc ...            router.archive_wait: 15s
 #   DIST=recent RECENT=95 RECENT_WINDOW=30d ...
 #                                          plgm v7.5.0's recent pattern: 95% of finds and
-#                                          updates reach the last 30 days, the rest uniform
+#                                          updates reach the last 30 days, the rest uniform;
+#                                          RECENT_KIND=latest makes the newest of them the hottest
 #
 # The documents are orders of about 1.2KB with an int64 _id that grows with
 # insertion (plgm's sequence key) and a created_at that follows it, so key 1 is
@@ -53,6 +54,7 @@ SECS=${SECS:-180}
 DIST=${DIST:-latest}
 RECENT=${RECENT:-95}
 RECENT_WINDOW=${RECENT_WINDOW:-30d}
+RECENT_KIND=${RECENT_KIND:-uniform}
 AGE=${AGE:-180d}
 CPUS=${CPUS:-2}
 MEM=${MEM:-4g}
@@ -64,7 +66,7 @@ RT="mongodb://dba:secret@$NODEIP:27802/?authSource=admin&directConnection=true"
 DB=plgmbench
 META=_thermocline_plgmbench
 CFG=/root/plgmbench.yaml
-X=/usr/local/bin/cline
+X=${X:-/usr/local/bin/cline}
 mkdir -p "$OUT"
 t() { echo "$(date -u +%T) $*" | tee -a "$OUT/progress.out"; }
 msh() { docker exec "$NODE" mongosh "$1" --quiet --eval "$2"; }
@@ -159,7 +161,7 @@ concurrency: $1
 duration: "${2}s"
 access_pattern:
   kind: $DIST
-$([ "$DIST" = recent ] && printf '  recent_window: %s\n  recent_traffic_percent: %s\n' "$RECENT_WINDOW" "$RECENT")
+$([ "$DIST" = recent ] && printf '  recent_window: %s\n  recent_traffic_percent: %s\n  recent_kind: %s\n' "$RECENT_WINDOW" "$RECENT" "$RECENT_KIND")
 find_percent: 85
 update_percent: 10
 insert_percent: 5
@@ -270,7 +272,7 @@ if [ "$ARM" = tc ]; then
   t "tc: adopted, fast tier $([ "${KEEPHOT:-0}" = 1 ] && echo "kept, $HOTN orders" || echo empty), AGE $AGE"
 fi
 for w in $WORKERS; do
-  L="$ARM${KEEPHOT:+-hot}-$DIST$([ "$DIST" = recent ] && echo "$RECENT")-w$w"
+  L="$ARM${KEEPHOT:+-hot}-$DIST$([ "$DIST" = recent ] && echo "$RECENT${RECENT_KIND#uniform}")-w$w"
   if [ "$ARM" = tc ]; then plgmcfg "$w" "$SECS" "$URI" 0; else coldcfg "$w" "$SECS" "$URI" 0; fi > "$OUT/$L.yaml"
   r0=$(ioreads node1); h0=$(ioreads node3); c0=$(cpuns node1); hc0=$(cpuns node3); n0=$(cpuns node0)
   "$PLGM" "$OUT/$L.yaml" > "$OUT/$L.out" 2>&1
