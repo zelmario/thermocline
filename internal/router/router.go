@@ -460,11 +460,12 @@ func (r *Router) enableCache() {
 	// turns even that off.
 	//
 	// What it costs, measured rather than described as a hash and a table:
-	// 2.7us and 976 bytes per cacheable read, on the shapes BenchmarkShape
-	// builds, against the 130us of proxy overhead a read already carries. About
-	// two per cent, and only on find, count, distinct and aggregate. Worth
-	// knowing before turning it off: the number it buys is what makes the
-	// decision to enable the cache something other than a guess.
+	// on plgm's reads by _id it was 7% of the proxy's CPU, the shape alone
+	// 3.1us, 976 bytes and 27 allocations a read. The shape is now built
+	// without them, 2.0us and 4 allocations on the shape BenchmarkShape
+	// builds. Only on find, count, distinct and aggregate. Worth knowing
+	// before turning it off: the number it buys is what makes the decision to
+	// enable the cache something other than a guess.
 	if r.cfg.Cache.Measuring() {
 		r.advisor = cache.NewAdvisor(r.cfg.Cache.MaxQueries, maxParamsPerShape, r.cfg.Cache.MaxTTL.D())
 	}

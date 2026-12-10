@@ -1,12 +1,12 @@
 package cache
 
 import (
-	"hash/fnv"
-	"sort"
+	"bytes"
 	"strconv"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // A query has a shape and a set of parameters, and the two have to be told
@@ -37,36 +37,114 @@ import (
 // report prints, and an operator has to recognise their own query in it.
 func Shape(name, ns string, cmd bson.Raw) (shape string, params uint64) {
 	var sb strings.Builder
+	sb.Grow(len(name) + len(ns) + 96)
 	sb.WriteString(name)
 	sb.WriteByte(' ')
 	sb.WriteString(ns)
-	h := fnv.New64a()
+	h := newFNV()
 
-	elems, err := cmd.Elements()
-	if err != nil {
+	// Every read of the hot path comes through here while the advisor is on,
+	// which is the default. Built from bson.Raw.Elements, a map and a sorted
+	// key slice, it made 27 allocations a read, and the advisor took 7% of
+	// the proxy's CPU on plgm's reads by _id. The same walk without them
+	// gives the same bytes; TestShapeMatchesTheReference holds it to that.
+	var arr [16]bsoncore.Element
+	elems, ok := elements(cmd, arr[:0])
+	if !ok {
 		return sb.String(), 0
 	}
 	// Sorted, so two drivers that order the same command differently are
-	// recognised as asking the same thing.
-	keys := make([]string, 0, len(elems))
-	byKey := make(map[string]bson.RawValue, len(elems))
+	// recognised as asking the same thing. Insertion sort, stable, on a
+	// handful of keys.
+	n := 0
 	for _, e := range elems {
-		k := e.Key()
-		if skipInShape[k] || k == name {
+		k := e.KeyBytes()
+		if skipInShape[string(k)] || string(k) == name {
 			continue
 		}
-		keys = append(keys, k)
-		byKey[k] = e.Value()
+		elems[n] = e
+		n++
 	}
-	sort.Strings(keys)
-
-	for _, k := range keys {
+	elems = elems[:n]
+	for i := 1; i < len(elems); i++ {
+		for j := i; j > 0 && bytes.Compare(elems[j].KeyBytes(), elems[j-1].KeyBytes()) < 0; j-- {
+			elems[j], elems[j-1] = elems[j-1], elems[j]
+		}
+	}
+	for i, e := range elems {
+		k := e.KeyBytes()
+		// A key given twice was one map entry, holding the last value, and
+		// written once per occurrence.
+		last := e
+		for _, f := range elems[i+1:] {
+			if !bytes.Equal(f.KeyBytes(), k) {
+				break
+			}
+			last = f
+		}
 		sb.WriteByte(' ')
-		sb.WriteString(k)
+		sb.Write(k)
 		sb.WriteByte('=')
-		writeShape(&sb, h, byKey[k])
+		v := last.Value()
+		writeShape(&sb, &h, bson.RawValue{Type: bson.Type(v.Type), Value: v.Data})
 	}
-	return sb.String(), h.Sum64()
+	return sb.String(), uint64(h)
+}
+
+// elements is bson.Raw.Elements appending to buf: the same checks, in the
+// same order, so it fails where Elements fails.
+func elements(d []byte, buf []bsoncore.Element) ([]bsoncore.Element, bool) {
+	if len(d) == 0 {
+		return buf, true
+	}
+	length, rem, ok := bsoncore.ReadLength(d)
+	if !ok {
+		return buf, false
+	}
+	length -= 4
+	var elem bsoncore.Element
+	for length > 1 {
+		elem, rem, ok = bsoncore.ReadElement(rem)
+		length -= int32(len(elem))
+		if !ok || elem.Validate() != nil {
+			return buf, false
+		}
+		buf = append(buf, elem)
+	}
+	return buf, true
+}
+
+// validValues says bson.RawArray.Values would not fail on a.
+func validValues(a []byte) bool {
+	length, rem, ok := bsoncore.ReadLength(a)
+	if !ok {
+		return false
+	}
+	length -= 4
+	var elem bsoncore.Element
+	for length > 1 {
+		elem, rem, ok = bsoncore.ReadElement(rem)
+		length -= int32(len(elem))
+		if !ok || elem.Value().Validate() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// fnv64a is hash/fnv's 64-bit FNV-1a without the allocation New64a makes.
+type fnv64a uint64
+
+func newFNV() fnv64a { return 14695981039346656037 }
+
+func (h *fnv64a) Write(b []byte) (int, error) {
+	x := *h
+	for _, c := range b {
+		x ^= fnv64a(c)
+		x *= 1099511628211
+	}
+	*h = x
+	return len(b), nil
 }
 
 // skipInShape are the fields that belong to a conversation rather than to the
@@ -91,7 +169,7 @@ var skipInShape = map[string]bool{
 
 // writeShape appends the structure of a value and feeds its contents to the
 // parameter hash.
-func writeShape(sb *strings.Builder, h interface{ Write([]byte) (int, error) }, v bson.RawValue) {
+func writeShape(sb *strings.Builder, h *fnv64a, v bson.RawValue) {
 	switch v.Type {
 	case bson.TypeEmbeddedDocument:
 		doc, ok := v.DocumentOK()
@@ -99,45 +177,55 @@ func writeShape(sb *strings.Builder, h interface{ Write([]byte) (int, error) }, 
 			sb.WriteString("?")
 			return
 		}
-		elems, err := doc.Elements()
-		if err != nil {
+		// Checked whole before anything is written, as Elements did.
+		if _, ok := elements(doc, nil); !ok {
 			sb.WriteString("?")
 			return
 		}
 		sb.WriteByte('{')
-		for i, e := range elems {
+		_, rem, _ := bsoncore.ReadLength(doc)
+		for i := 0; ; i++ {
+			elem, next, ok := bsoncore.ReadElement(rem)
+			if !ok {
+				break
+			}
+			rem = next
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(e.Key())
+			sb.Write(elem.KeyBytes())
 			sb.WriteByte(':')
-			writeShape(sb, h, e.Value())
+			ev := elem.Value()
+			writeShape(sb, h, bson.RawValue{Type: bson.Type(ev.Type), Value: ev.Data})
 		}
 		sb.WriteByte('}')
 	case bson.TypeArray:
 		arr, ok := v.ArrayOK()
-		if !ok {
-			sb.WriteString("?")
-			return
-		}
-		vals, err := arr.Values()
-		if err != nil {
+		if !ok || !validValues(arr) {
 			sb.WriteString("?")
 			return
 		}
 		sb.WriteByte('[')
-		for i, e := range vals {
+		_, rem, _ := bsoncore.ReadLength(arr)
+		for i := 0; ; i++ {
+			elem, next, ok := bsoncore.ReadElement(rem)
+			if !ok {
+				break
+			}
+			rem = next
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			writeShape(sb, h, e)
+			ev := elem.Value()
+			writeShape(sb, h, bson.RawValue{Type: bson.Type(ev.Type), Value: ev.Data})
 		}
 		sb.WriteByte(']')
 	default:
 		// A leaf. Its type is part of the shape, because 1 and "1" are
 		// different questions; its value is a parameter.
 		sb.WriteString("?")
-		_, _ = h.Write([]byte(strconv.Itoa(int(v.Type))))
+		var num [4]byte
+		_, _ = h.Write(strconv.AppendInt(num[:0], int64(v.Type), 10))
 		_, _ = h.Write(v.Value)
 	}
 }
@@ -154,29 +242,31 @@ func writeShape(sb *strings.Builder, h interface{ Write([]byte) (int, error) }, 
 // So the batch is what is hashed, or the fields of a plain reply that are the
 // answer rather than the bookkeeping.
 func ResultHash(reply bson.Raw) uint64 {
-	h := fnv.New64a()
+	h := newFNV()
 	if cur, err := reply.LookupErr("cursor"); err == nil {
 		if doc, ok := cur.DocumentOK(); ok {
 			for _, field := range []string{"firstBatch", "nextBatch"} {
 				if b, berr := doc.LookupErr(field); berr == nil {
 					_, _ = h.Write(b.Value)
-					return h.Sum64()
+					return uint64(h)
 				}
 			}
 		}
 	}
-	elems, err := reply.Elements()
-	if err != nil {
+	var arr [16]bsoncore.Element
+	elems, ok := elements(reply, arr[:0])
+	if !ok {
 		return 0
 	}
 	for _, e := range elems {
-		if volatileInReply[e.Key()] {
+		k := e.KeyBytes()
+		if volatileInReply[string(k)] {
 			continue
 		}
-		_, _ = h.Write([]byte(e.Key()))
-		_, _ = h.Write(e.Value().Value)
+		_, _ = h.Write(k)
+		_, _ = h.Write(e.Value().Data)
 	}
-	return h.Sum64()
+	return uint64(h)
 }
 
 // volatileInReply changes on every execution and says nothing about the answer.
