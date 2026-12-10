@@ -3,9 +3,12 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"sort"
+	"strconv"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // Payloads returns the kind 1 document sequences, keyed by identifier.
@@ -205,28 +208,70 @@ func (m *Message) Inlined() (bson.Raw, error) {
 	if len(payloads) == 0 {
 		return doc, nil
 	}
-	elems, err := doc.Elements()
-	if err != nil {
-		return nil, err
-	}
-	out := make(bson.D, 0, len(elems)+len(payloads))
-	for _, e := range elems {
-		out = append(out, bson.E{Key: e.Key(), Value: e.Value()})
+	// Written as bytes: the body's own elements, then each sequence as an
+	// array. Built as a bson.D and marshalled, it cost 1.6% of the proxy's
+	// CPU on plgm's mix, every insert a driver sends being a sequence.
+	// TestInlinedMatchesTheReference holds it to the bytes that gave.
+	body, ok := elementBytes(doc)
+	if !ok {
+		return nil, errCorruptCommand
 	}
 	names := make([]string, 0, len(payloads))
-	for name := range payloads {
+	size := len(doc)
+	for name, docs := range payloads {
 		if _, lerr := doc.LookupErr(name); lerr == nil {
 			continue
 		}
 		names = append(names, name)
+		size += len(name) + 16
+		for _, d := range docs {
+			size += len(d) + 8
+		}
 	}
 	sort.Strings(names)
+	out := make([]byte, 4, size+5)
+	out = append(out, body...)
+	var key [20]byte
 	for _, name := range names {
-		arr := make(bson.A, 0, len(payloads[name]))
-		for _, d := range payloads[name] {
-			arr = append(arr, d)
+		var at int32
+		at, out = bsoncore.AppendArrayElementStart(out, name)
+		for i, d := range payloads[name] {
+			out = bsoncore.AppendDocumentElement(out, string(strconv.AppendInt(key[:0], int64(i), 10)), d)
 		}
-		out = append(out, bson.E{Key: name, Value: arr})
+		out, err = bsoncore.AppendArrayEnd(out, at)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return bson.Marshal(out)
+	out = append(out, 0)
+	binary.LittleEndian.PutUint32(out, uint32(len(out)))
+	return out, nil
 }
+
+// elementBytes returns the bytes of the elements bson.Raw.Elements would
+// return for doc, end to end, and false where it would fail: the same reads
+// and checks, without the slice.
+func elementBytes(doc []byte) ([]byte, bool) {
+	if len(doc) == 0 {
+		return nil, true
+	}
+	length, rem, ok := bsoncore.ReadLength(doc)
+	if !ok {
+		return nil, false
+	}
+	length -= 4
+	used := 0
+	var elem bsoncore.Element
+	for length > 1 {
+		elem, rem, ok = bsoncore.ReadElement(rem)
+		length -= int32(len(elem))
+		if !ok || elem.Validate() != nil {
+			return nil, false
+		}
+		used += len(elem)
+	}
+	return doc[4 : 4+used], true
+}
+
+// errCorruptCommand is a command document whose elements do not read.
+var errCorruptCommand = errors.New("wire: command document is corrupt")

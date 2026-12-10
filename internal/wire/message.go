@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // Opcodes this proxy understands.
@@ -205,11 +206,13 @@ func (m *Message) CommandName() (name, db string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	elems, err := doc.Elements()
-	if err != nil || len(elems) == 0 {
+	// Every element checked as Elements did, without the slice it built for
+	// the first key: 1% of the proxy's CPU on plgm's reads by _id.
+	elems, ok := elementBytes(doc)
+	if !ok || len(elems) == 0 {
 		return "", "", ErrNotCommand
 	}
-	name = elems[0].Key()
+	name = bsoncore.Element(elems).Key()
 
 	if v, lookupErr := doc.LookupErr("$db"); lookupErr == nil {
 		db, _ = v.StringValueOK()
