@@ -11,6 +11,7 @@
 package router
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -989,6 +990,7 @@ func (r *Router) serve(ctx context.Context, client net.Conn) {
 	c := &conn{
 		r:        r,
 		client:   client,
+		clientIn: bufio.NewReader(client),
 		upstream: upstream,
 		dialed:   upstreamAddr,
 		log:      r.log,
@@ -1113,9 +1115,15 @@ const drainGrace = 5 * time.Second
 type conn struct {
 	// busy is set while a command is being handled, so a stop can tell a
 	// connection with something in flight from one blocked on a read.
-	busy     atomic.Bool
-	r        *Router
-	client   net.Conn
+	busy   atomic.Bool
+	r      *Router
+	client net.Conn
+	// clientIn buffers what the client sends. Read straight from client, a
+	// message was two reads, its header and then its body, and every read
+	// is a system call: 7% of the proxy's CPU went to reads on plgm's reads
+	// by _id. 4KB a connection, which holds a whole point read. pump is its
+	// only reader.
+	clientIn *bufio.Reader
 	upstream net.Conn
 	// dialed is the member a proxied connection's own upstream was dialed to.
 	// It never changes, because the connection carries the client's identity
@@ -1257,6 +1265,9 @@ type conn struct {
 }
 
 func (c *conn) pump(ctx context.Context) error {
+	if c.clientIn == nil {
+		c.clientIn = bufio.NewReader(c.client)
+	}
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -1265,7 +1276,7 @@ func (c *conn) pump(ctx context.Context) error {
 		// many ways out and only one way in: false is exactly "parked in the
 		// read below", which is what a stop may close.
 		c.busy.Store(false)
-		msg, err := wire.ReadStarted(c.client, c.startMessageDeadline)
+		msg, err := wire.ReadStarted(c.clientIn, c.startMessageDeadline)
 		if err != nil {
 			return err
 		}
