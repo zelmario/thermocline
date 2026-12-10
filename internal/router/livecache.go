@@ -120,6 +120,12 @@ func (c *conn) liveLookup(ctx context.Context, msg *wire.Message, name, db strin
 		}
 		return nil, false
 	}
+	if c.r.live.Passes(q) {
+		if c.r.liveVerify != nil {
+			c.liveVerifySkip(ns, "a tiered point read")
+		}
+		return nil, false
+	}
 	// The router refuses a tiered namespace whose archive refused one of its
 	// documents (see superset.go), and the cache answered it: an entry filled
 	// before the refusal was known, or the count of both tiers, which holds the

@@ -151,7 +151,44 @@ it differs in four ways:
    and not filled again for 10 minutes.
 
 A tiered entry is asked again every 10 seconds, so it is never kept longer than
-the proxy would trust the proof it rested on.
+the proxy would trust the proof it rested on. One kind is not: a read of one
+`_id` alone that the fast tier held when it was filled. Its document is in the
+answer for as long as the fast tier holds it, and leaving the fast tier is a
+delete on the stream, which drops the entry.
+
+## Reads of one _id on a tiered collection
+
+A `find` whose filter is one `_id` and nothing else is left to MongoDB on a
+tiered collection, without looking in the cache. mongod answers it from the
+`_id` index, which costs about what the cache spends to miss it: parsing the
+command, taking its lock, looking in its maps. A hit saves little, and every
+fill is a read of the fast tier the client did not ask for.
+
+Measured on the Docker rig with plgm 7.5's `recent` pattern: 95% of reads by
+`_id` in the last 30 days, the newest asked most, 180 days in the fast tier.
+In operations a second:
+
+| Cache | 128 workers | 256 workers | Answered from memory |
+|---|---|---|---|
+| Off | 6,671 and 6,651 | 6,649 and 6,715 | |
+| On, taking these reads | 6,088 and 5,778 | 6,239 and 5,810 | 16% |
+
+The cache answered one read in six and the proxy did 6 to 13% less work a
+second. On that rig the proxy, both replica sets and the load generator share
+20 cores, so CPU the cache takes is CPU every other part loses. A proxy on its
+own host may come out differently, which this does not show.
+
+The same `_id` beside another field, or in an `$in`, is still taken: those
+answers cost mongod more than one lookup. An untiered collection is not
+affected. To have the cache take these reads anyway:
+
+```yaml
+router:
+  live_cache:
+    tiered_point_reads: true
+```
+
+Each one passed is counted in `live_point_reads_passed`.
 
 ## Shapes that never repeat
 
@@ -186,6 +223,7 @@ Every counter is on the dashboard and in Prometheus with a `_total` suffix (see
 | `live_fills` | Entries filled from MongoDB |
 | `live_unproven` | Tiered fills the fast tier could not prove, so not held |
 | `live_shapes_rested`, `live_fills_rested` | Shapes put to rest, and the fills they did not ask for |
+| `live_point_reads_passed` | Reads of one `_id` alone on a tiered collection, left to mongod |
 | `live_dropped` | Entries evicted for space, or invalidated by a change it could not apply |
 | `live_refused_shapes` | Shapes refused because a document showed they could not be answered exactly |
 | `live_entries`, `live_bytes` | What it holds now |

@@ -1282,6 +1282,12 @@ type LiveCacheConfig struct {
 	// moves is the oplog scan and the lookup of every updated document, off
 	// the node every client is waiting on.
 	StreamFrom string `yaml:"stream_from"`
+	// TieredPointReads makes the cache take a find of one _id alone on a
+	// tiered collection. Off by default: mongod answers one from its _id index
+	// for about what the cache spends to miss it, and on plgm's reads by _id
+	// the proxy did 6 to 13% fewer operations a second with the cache taking
+	// them. See livecache.Cache.Passes.
+	TieredPointReads bool `yaml:"tiered_point_reads"`
 	// VerifyLog, when set, makes the cache prove itself instead of answer:
 	// every read it could answer is answered as if it were off, and the two
 	// answers are compared, a line per comparison appended to this file. A

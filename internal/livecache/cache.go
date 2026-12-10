@@ -119,11 +119,15 @@ type Cache struct {
 	prove   ProveFunc
 	merge   MergeFunc
 	archive ArchiveFunc
+	// pointReads takes reads of one tiered _id alone. See Passes.
+	pointReads bool
 
 	Hits, Misses, Behind, Fills, Dropped, Refusals, Unproven atomic.Int64
 	// Rests counts shapes put to rest, Rested the fills a resting shape did
 	// not ask for. See rest.
 	Rests, Rested atomic.Int64
+	// Passed counts reads Passes left to mongod.
+	Passed atomic.Int64
 }
 
 // ProveFunc reports how many of docs, the head of the fast tier's answer to a
@@ -171,6 +175,33 @@ func (c *Cache) GroupArchive(f ArchiveFunc) { c.archive = f }
 
 func (c *Cache) isTiered(ns string) bool {
 	return c.tiered != nil && c.tiered(ns)
+}
+
+// TakeTieredPointReads makes the cache take a find of one _id alone on a
+// tiered namespace, which Passes otherwise leaves to mongod. Called before Run.
+func (c *Cache) TakeTieredPointReads(on bool) { c.pointReads = on }
+
+// Passes says q is a read the cache leaves to mongod without looking: a find
+// of one _id alone on a tiered namespace. It counts the ones it passes.
+//
+// Such a read costs mongod one lookup in the _id index, which is about what
+// the cache spends to miss it: parsing the command, its lock, its maps. A hit
+// saves little, and a fill is a read of the fast tier the client did not ask
+// for. On plgm's reads by _id, 95% of them in the last 30 days and the newest
+// asked most, the cache answered 16% of them and the proxy did 6 to 13% fewer
+// operations a second with it on than off, on 128 and 256 workers. The same
+// _id inside a larger filter, or in an $in, is still taken.
+func (c *Cache) Passes(q Query) bool {
+	if !c.pointRead(q) {
+		return false
+	}
+	c.Passed.Add(1)
+	return true
+}
+
+func (c *Cache) pointRead(q Query) bool {
+	return !c.pointReads && q.Kind == KindFind && len(q.Eq) == 1 && q.Eq[0].Field == "_id" &&
+		len(q.Ranges) == 0 && len(q.In) == 0 && c.isTiered(q.NS)
 }
 
 type shape struct {
@@ -738,6 +769,9 @@ type Position struct {
 // GetAt is Get, with the position the answer stands for, read under the same
 // lock as the answer itself.
 func (c *Cache) GetAt(q Query) (bson.Raw, Position, bool) {
+	if c.pointRead(q) {
+		return nil, Position{}, false
+	}
 	key := q.entryKey()
 	sid := q.shapeID()
 	// Released by hand, so the reply is built outside the lock, and by the
@@ -1890,7 +1924,7 @@ func (c *Cache) Advance(at bson.Timestamp) {
 type Stats struct {
 	Entries, Bytes                                           int
 	Hits, Misses, Behind, Fills, Dropped, Refusals, Unproven int64
-	Rests, Rested                                            int64
+	Rests, Rested, Passed                                    int64
 }
 
 func (c *Cache) Stats() Stats {
@@ -1901,6 +1935,7 @@ func (c *Cache) Stats() Stats {
 	s.Fills, s.Dropped, s.Refusals = c.Fills.Load(), c.Dropped.Load(), c.Refusals.Load()
 	s.Unproven = c.Unproven.Load()
 	s.Rests, s.Rested = c.Rests.Load(), c.Rested.Load()
+	s.Passed = c.Passed.Load()
 	return s
 }
 

@@ -1175,6 +1175,7 @@ func TestPointReadTheFastTierHoldsDoesNotExpire(t *testing.T) {
 	for _, held := range []bool{true, false} {
 		c := New(1 << 20)
 		c.Tiers(func(string) bool { return true }, nil, nil)
+		c.TakeTieredPointReads(true)
 		t0 := time.Unix(1_000_000, 0)
 		clock := t0
 		c.now = func() time.Time { return clock }
@@ -1221,5 +1222,57 @@ func TestPointReadTheFastTierHoldsDoesNotExpire(t *testing.T) {
 	clock = t0.Add(tieredTTL + time.Millisecond)
 	if _, hit := c.Get(q2); hit {
 		t.Error("_id and category: served past tieredTTL")
+	}
+}
+
+// TestTieredPointReadsPassed: a find of one _id alone on a tiered namespace is
+// left to mongod unless TakeTieredPointReads, even with an entry that would
+// answer it, and counted. On an untiered namespace, and with more than the _id
+// in the filter or an $in, it is taken as before.
+func TestTieredPointReadsPassed(t *testing.T) {
+	find := func(ns string, filter bson.D) Query {
+		t.Helper()
+		_, coll := splitNS(ns)
+		q, ok := ParseFind(ns, raw(t, bson.D{
+			{Key: "find", Value: coll},
+			{Key: "filter", Value: filter},
+			{Key: "limit", Value: int32(1)},
+		}))
+		if !ok {
+			t.Fatalf("%v not understood", filter)
+		}
+		return q
+	}
+	point := find("shop.orders", bson.D{{Key: "_id", Value: "p1"}})
+	both := find("shop.orders", bson.D{{Key: "_id", Value: "p1"}, {Key: "category", Value: "a"}})
+	in := find("shop.orders", bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{"p1"}}}}})
+	other := find("shop.orders", bson.D{{Key: "category", Value: "a"}})
+	untiered := find("shop.products", bson.D{{Key: "_id", Value: "p1"}})
+	tiered := func(ns string) bool { return ns == "shop.orders" }
+
+	for _, take := range []bool{false, true} {
+		c := New(1 << 20)
+		c.Tiers(tiered, nil, nil)
+		c.TakeTieredPointReads(take)
+		for _, q := range []Query{point, both, in, other, untiered} {
+			f := &inflight{q: q, key: q.entryKey(), p0: bson.Timestamp{T: 10}}
+			c.installAt(f, []bson.Raw{raw(t, product("p1", "a", 1))}, true, 0, time.Time{})
+		}
+		want := map[string]bool{"point": take, "both": true, "in": true, "other": true, "untiered": true}
+		for name, q := range map[string]Query{"point": point, "both": both, "in": in, "other": other, "untiered": untiered} {
+			if passed := c.Passes(q); passed == want[name] {
+				t.Errorf("take=%v %s: Passes=%v", take, name, passed)
+			}
+			if _, hit := c.Get(q); hit != want[name] {
+				t.Errorf("take=%v %s: hit=%v, want %v", take, name, hit, want[name])
+			}
+		}
+		wantPassed := int64(1)
+		if take {
+			wantPassed = 0
+		}
+		if got := c.Stats().Passed; got != wantPassed {
+			t.Errorf("take=%v: Passed=%d, want %d", take, got, wantPassed)
+		}
 	}
 }

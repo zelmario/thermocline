@@ -797,6 +797,7 @@ func (r *Router) Listen(ctx context.Context) error {
 		r.live.Tiers(r.cfg.Manages, r.liveProve, r.liveMerge)
 		r.live.GroupArchive(r.liveArchive)
 		r.live.SetMaxStaleness(r.cfg.LiveCache.MaxStaleness.D())
+		r.live.TakeTieredPointReads(r.cfg.LiveCache.TieredPointReads)
 		if p := r.cfg.LiveCache.VerifyLog; p != "" {
 			r.liveVerify = &liveVerifier{path: p}
 			r.log.Warn("the live cache is in verify mode: it answers nothing and compares every answer it could have given",
