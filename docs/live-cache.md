@@ -190,6 +190,15 @@ router:
 
 Each one passed is counted in `live_point_reads_passed`.
 
+Passing them does not make the cache free. With every read passed, the same
+load ran 3 to 6% below the cache off, in three runs of each interleaved: 6,427
+against 6,785 operations a second at 128 workers, 6,438 against 6,829 at 256.
+The proxy's own CPU was the same in both arms, about 375% of a core. What is
+left is following the change stream, where mongod looks up the whole document
+of every update for an `updateLookup`, on the same cores. So turn the cache on
+for a load that asks it questions it can answer, such as listings, counts and
+reports, and measure that load with it off as well.
+
 ## Shapes that never repeat
 
 Every miss asks for a fill. That pays when the entry is asked for again, and a

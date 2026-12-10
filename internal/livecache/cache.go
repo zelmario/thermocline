@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 
 	"github.com/zelmario/thermocline/internal/primarywatch"
 )
@@ -193,6 +194,34 @@ func (c *Cache) TakeTieredPointReads(on bool) { c.pointReads = on }
 // _id inside a larger filter, or in an $in, is still taken.
 func (c *Cache) Passes(q Query) bool {
 	if !c.pointRead(q) {
+		return false
+	}
+	c.Passed.Add(1)
+	return true
+}
+
+// PassesFind is Passes for a find, read from the command's bytes before it is
+// parsed: a filter of one element, _id, whose value is not a document. Parsed,
+// such a filter is an equality on _id alone or is not understood, and either
+// way the cache does not answer it. Parsing it to find that out cost 4% of
+// the proxy's CPU on plgm's reads by _id, more than the cache's whole stream.
+func (c *Cache) PassesFind(ns string, cmd bson.Raw) bool {
+	if c.pointReads || !c.isTiered(ns) {
+		return false
+	}
+	v, err := cmd.LookupErr("filter")
+	if err != nil {
+		return false
+	}
+	f, ok := v.DocumentOK()
+	if !ok {
+		return false
+	}
+	first, err := bsoncore.Document(f).IndexErr(0)
+	if err != nil || first.Key() != "_id" || first.Value().Type == bsoncore.TypeEmbeddedDocument {
+		return false
+	}
+	if _, err := bsoncore.Document(f).IndexErr(1); err == nil {
 		return false
 	}
 	c.Passed.Add(1)

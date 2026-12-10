@@ -103,6 +103,12 @@ func (c *conn) liveLookup(ctx context.Context, msg *wire.Message, name, db strin
 	var q livecache.Query
 	switch name {
 	case "find":
+		if c.r.live.PassesFind(ns, cmd) {
+			if c.r.liveVerify != nil {
+				c.liveVerifySkip(ns, "a tiered point read")
+			}
+			return nil, false
+		}
 		q, ok = livecache.ParseFind(ns, cmd)
 	case "count":
 		q, ok = livecache.ParseCount(ns, cmd)

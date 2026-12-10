@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -1274,5 +1275,62 @@ func TestTieredPointReadsPassed(t *testing.T) {
 		if got := c.Stats().Passed; got != wantPassed {
 			t.Errorf("take=%v: Passed=%d, want %d", take, got, wantPassed)
 		}
+	}
+}
+
+// TestPassesFindNeverSkipsWhatCouldBeAnswered: PassesFind reads the bytes
+// before ParseFind, so it must only pass a find the parsed query would also
+// leave alone: one Passes takes, or one ParseFind does not understand. Over
+// random filters, and for the shapes the cache does answer.
+func TestPassesFindNeverSkipsWhatCouldBeAnswered(t *testing.T) {
+	tiered := func(ns string) bool { return ns == "shop.orders" }
+	c := New(1 << 20)
+	c.Tiers(tiered, nil, nil)
+	ref := New(1 << 20)
+	ref.Tiers(tiered, nil, nil)
+	vals := []any{int32(1), "p1", bson.D{{Key: "$in", Value: bson.A{"p1"}}}, bson.D{{Key: "$gte", Value: 3}},
+		bson.D{{Key: "$eq", Value: 1}}, bson.A{1, 2}, nil, bson.D{}}
+	fields := []string{"_id", "category", "$or", "a.b"}
+	rng := rand.New(rand.NewSource(4))
+	passed := 0
+	for i := 0; i < 5000; i++ {
+		filter := bson.D{}
+		for n := rng.Intn(3); n >= 0; n-- {
+			filter = append(filter, bson.E{Key: fields[rng.Intn(len(fields))], Value: vals[rng.Intn(len(vals))]})
+		}
+		for _, ns := range []string{"shop.orders", "shop.products"} {
+			_, coll := splitNS(ns)
+			cmd := raw(t, bson.D{{Key: "find", Value: coll}, {Key: "filter", Value: filter}, {Key: "limit", Value: int32(1)}})
+			if !c.PassesFind(ns, cmd) {
+				continue
+			}
+			passed++
+			if q, ok := ParseFind(ns, cmd); ok && !ref.Passes(q) {
+				t.Fatalf("%s %v: passed from bytes, but parsed it is a query the cache answers", ns, filter)
+			}
+		}
+	}
+	if passed == 0 {
+		t.Fatal("nothing passed: the test checks nothing")
+	}
+	for _, f := range []bson.D{
+		{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{"p1"}}}}},
+		{{Key: "_id", Value: "p1"}, {Key: "category", Value: "a"}},
+		{{Key: "category", Value: "a"}},
+	} {
+		if c.PassesFind("shop.orders", raw(t, bson.D{{Key: "find", Value: "orders"}, {Key: "filter", Value: f}})) {
+			t.Errorf("%v passed", f)
+		}
+	}
+	point := raw(t, bson.D{{Key: "find", Value: "orders"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "p1"}}}})
+	if !c.PassesFind("shop.orders", point) {
+		t.Error("a tiered point read was not passed")
+	}
+	if c.PassesFind("shop.products", point) {
+		t.Error("an untiered point read was passed")
+	}
+	c.TakeTieredPointReads(true)
+	if c.PassesFind("shop.orders", point) {
+		t.Error("passed with tiered_point_reads on")
 	}
 }
