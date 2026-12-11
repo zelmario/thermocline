@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/zelmario/thermocline/internal/meta"
+	"github.com/zelmario/thermocline/internal/watermark"
 )
 
 // An insert carrying an _id that lives only in the archive was not checked at
@@ -65,8 +66,17 @@ func (r *Router) archivedIDClashes(ctx context.Context, ns string, docs []bson.R
 
 // archivedIDClashesNow is archivedIDClashes asked of the archive as it stands.
 func (r *Router) archivedIDClashesNow(ctx context.Context, ns string, docs []bson.Raw) ([]keyClash, error) {
-	if mark, known := r.completeness(ctx, ns); known && mark.Claimed && mark.CoversAll() {
+	mark, known := r.completeness(ctx, ns)
+	if known && mark.Claimed && mark.CoversAll() {
 		return nil, nil
+	}
+	// An _id above the ceiling the evictor keeps is not one the archive holds
+	// alone, so there is nothing to ask it. Only from a claim row read now
+	// or within its TTL: one held under router.claim_grace is not known, and
+	// the archive is asked as before. See watermark.IDCeiling.
+	var ceiling watermark.IDCeiling
+	if known {
+		ceiling = mark.Ceiling
 	}
 
 	ids := make(bson.A, 0, len(docs))
@@ -75,6 +85,10 @@ func (r *Router) archivedIDClashesNow(ctx context.Context, ns string, docs []bso
 		val, err := doc.LookupErr("_id")
 		if err != nil {
 			// No _id, so the server generates one and it cannot collide.
+			continue
+		}
+		if ceiling.Above(val) {
+			r.Stats.IDChecksSkipped.Add(1)
 			continue
 		}
 		ids = append(ids, val)

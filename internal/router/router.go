@@ -416,6 +416,9 @@ type Stats struct {
 	// above zero means the archive was unreachable and this router answered
 	// anyway. See completeness.
 	ClaimGraceReads atomic.Int64
+	// IDChecksSkipped counts inserted _ids not asked of the archive because
+	// they lie above the namespace's _id ceiling. See watermark.IDCeiling.
+	IDChecksSkipped atomic.Int64
 	ClientsOpen     atomic.Int64
 	ClientsTotal    atomic.Int64
 }

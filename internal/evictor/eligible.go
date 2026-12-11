@@ -8,6 +8,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/zelmario/thermocline/internal/config"
+	"github.com/zelmario/thermocline/internal/watermark"
 )
 
 // candidate is one document the age rule selected, before the archive has been
@@ -118,4 +119,22 @@ func partition(cands []candidate, held, archived map[string]bool) outcome {
 // cutoff returns the instant a document must predate to be a candidate.
 func cutoff(now time.Time, olderThan time.Duration) time.Time {
 	return now.Add(-olderThan).UTC()
+}
+
+// underCeiling splits candidates into those at or below the _id ceiling, which
+// may be removed, and the number above it, which may not: a router skips the
+// archive's _id check for an insert above the ceiling, so removing one of
+// those would let an insert of its _id through beside the archived copy. See
+// watermark.IDCeiling.
+func underCeiling(c watermark.IDCeiling, cands []candidate) ([]candidate, int) {
+	kept := cands[:0:0]
+	above := 0
+	for _, d := range cands {
+		if c.Above(d.id) {
+			above++
+			continue
+		}
+		kept = append(kept, d)
+	}
+	return kept, above
 }

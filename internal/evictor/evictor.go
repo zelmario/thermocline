@@ -82,6 +82,10 @@ type Evictor struct {
 	skewMu    sync.Mutex
 	skew      time.Duration
 	skewKnown bool
+
+	// ceilings is each rule's _id ceiling as this sweep raised it. Nothing
+	// above it is removed. See raiseIDCeilings.
+	ceilings map[string]watermark.IDCeiling
 }
 
 // lastSkew reports the most recent clock comparison with the archive.
@@ -166,7 +170,10 @@ type Stats struct {
 	Held        int
 	Unconfirmed int
 	Backoffs    int
-	DryRun      bool
+	// AboveCeiling counts candidates left in place because their _id is above
+	// the sweep's _id ceiling. See raiseIDCeilings.
+	AboveCeiling int
+	DryRun       bool
 	// Paused says the sweep stopped part way because an operator paused
 	// eviction while it ran.
 	Paused bool
@@ -506,6 +513,19 @@ func (e *Evictor) sweepRule(ctx context.Context, rule config.EvictionRule, bound
 			}
 			stats.Paused = true
 			return stats, nil
+		}
+		if !e.dryRun {
+			ceiling, ok := e.ceilings[rule.NS]
+			if !ok {
+				return stats, fmt.Errorf("evict %s: no _id ceiling was raised for this sweep, nothing evicted", rule.NS)
+			}
+			below, above := underCeiling(ceiling, out.evict)
+			if above > 0 {
+				e.log.Info("documents above the _id ceiling left for the next sweep",
+					"ns", rule.NS, "count", above)
+			}
+			stats.AboveCeiling += above
+			out.evict = below
 		}
 		if len(out.evict) > 0 {
 			removed, err := e.evictBehind(ctx, rule.NS, hotColl, out.evict, age, behind)
@@ -1880,10 +1900,56 @@ func (e *Evictor) narrowClaims(ctx context.Context, boundaries map[string]time.T
 				"ns", rule.NS, "complete_from", boundary.Format(time.RFC3339))
 		}
 	}
-	if !raisedAny {
+	// The _id ceiling, in the same pass and under the same wait: raising it
+	// narrows what a router may skip, as raising the watermark narrows what
+	// it may answer from. See watermark.IDCeiling.
+	ceilings, raisedCeiling, err := e.raiseIDCeilings(ctx)
+	if err != nil {
+		return err
+	}
+	e.ceilings = ceilings
+	if !raisedAny && !raisedCeiling {
 		return nil
 	}
 	return e.settleClaim(ctx)
+}
+
+// raiseIDCeilings raises every rule's _id ceiling to the largest _id either
+// tier holds, and returns the ceilings as stored, which this sweep removes
+// nothing above.
+//
+// Both tiers. The archive's, for the _ids it was adopted with. The fast
+// tier's, for everything this sweep could remove: a document is removed only
+// once the archive holds it, and every document the archive holds and the
+// fast tier never did is below the archive's largest.
+//
+// Read before the sweep and not again, so a document written during the sweep
+// can lie above, if its age makes it a candidate at once. That one is left
+// for the next sweep, whose ceiling covers it. See sweepRule.
+func (e *Evictor) raiseIDCeilings(ctx context.Context) (map[string]watermark.IDCeiling, bool, error) {
+	out := make(map[string]watermark.IDCeiling, len(e.cfg.Rules))
+	raisedAny := false
+	for _, rule := range e.cfg.Rules {
+		db, coll := splitNS(rule.NS)
+		hotNum, hotOID, err := watermark.LargestIDs(ctx, e.hot.Database(db).Collection(coll))
+		if err != nil {
+			return nil, false, fmt.Errorf("read the largest _ids of the fast tier's %s: %w", rule.NS, err)
+		}
+		coldNum, coldOID, err := watermark.LargestIDs(ctx, e.cold.Database(db).Collection(coll))
+		if err != nil {
+			return nil, false, fmt.Errorf("read the largest _ids of the archive's %s: %w", rule.NS, err)
+		}
+		c, raised, err := e.marks.RaiseIDCeiling(ctx, rule.NS, hotNum, hotOID, coldNum, coldOID)
+		if err != nil {
+			return nil, false, err
+		}
+		out[rule.NS] = c
+		if raised {
+			raisedAny = true
+			e.log.Debug("_id ceiling raised", "ns", rule.NS)
+		}
+	}
+	return out, raisedAny, nil
 }
 
 // checkClock says how far this machine's clock is from the archive's, once.

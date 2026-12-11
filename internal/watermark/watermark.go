@@ -69,6 +69,11 @@ type Mark struct {
 	// worse failure than the one being fixed, and the next write stamps them.
 	Dimension string
 	Measured  bool
+
+	// Ceiling bounds the _ids the archive can hold that the fast tier does
+	// not. See IDCeiling. Read whether or not the namespace is Claimed, as
+	// IndexGen is.
+	Ceiling IDCeiling
 }
 
 // Complete reports whether a query reaching back to bound can be answered from
@@ -157,9 +162,10 @@ func markOf(raw bson.Raw, ns string) (Mark, error) {
 			gen = n
 		}
 	}
+	ceiling := ceilingOf(raw)
 	v, lerr := raw.LookupErr("completeFrom")
 	if lerr != nil {
-		return Mark{IndexGen: gen}, nil
+		return Mark{IndexGen: gen, Ceiling: ceiling}, nil
 	}
 	// Present but not a date is a different matter and stays an error: the
 	// caller reports the claim as unreadable and refuses, rather than guessing
@@ -169,7 +175,7 @@ func markOf(raw bson.Raw, ns string) (Mark, error) {
 		return Mark{}, fmt.Errorf("watermark for %s: completeFrom is %s, not a date",
 			ns, v.Type.String())
 	}
-	m := Mark{From: t.UTC(), Claimed: true, IndexGen: gen}
+	m := Mark{From: t.UTC(), Claimed: true, IndexGen: gen, Ceiling: ceiling}
 	if d, derr := raw.LookupErr("dimension"); derr == nil {
 		if name, ok := d.StringValueOK(); ok {
 			m.Dimension, m.Measured = name, true

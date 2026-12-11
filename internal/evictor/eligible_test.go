@@ -7,6 +7,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/zelmario/thermocline/internal/config"
+	"github.com/zelmario/thermocline/internal/watermark"
 )
 
 func cand(t *testing.T, ns string, id any) candidate {
@@ -182,5 +183,29 @@ func TestCutoff(t *testing.T) {
 	want := time.Date(2026, 5, 15, 12, 0, 0, 0, time.UTC)
 	if !got.Equal(want) {
 		t.Errorf("cutoff = %v, want %v", got, want)
+	}
+}
+
+// Nothing above the sweep's _id ceiling is removed: a router skips the
+// archive's _id check for an insert above it, so a removed document up there
+// could have its _id inserted again beside the archived copy.
+func TestUnderCeiling(t *testing.T) {
+	val := func(v any) bson.RawValue {
+		typ, b, _ := bson.MarshalValue(v)
+		return bson.RawValue{Type: typ, Value: b}
+	}
+	c := watermark.IDCeiling{Number: val(int64(10))}
+	cands := []candidate{{id: val(int64(9))}, {id: val(int64(10))}, {id: val(int64(11))}, {id: val("s")}, {id: val(12.0)}}
+	kept, above := underCeiling(c, cands)
+	if above != 2 || len(kept) != 3 {
+		t.Fatalf("kept %d, above %d; want 3 and 2", len(kept), above)
+	}
+	for _, d := range kept {
+		if c.Above(d.id) {
+			t.Fatalf("kept %v, which is above the ceiling", d.id)
+		}
+	}
+	if len(cands) != 5 || cands[2].id.Int64() != 11 {
+		t.Fatal("the caller's candidates were rewritten")
 	}
 }

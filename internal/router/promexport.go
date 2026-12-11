@@ -118,6 +118,7 @@ func (r *Router) writeMetrics(ctx context.Context, b *strings.Builder) {
 	// on 2026-10-30: 9,314 in five minutes, visible only inside refused_total.
 	counter("stale_refusals_total", "Reads and writes refused because mirroring had not caught up within router.archive_wait, under router.freshness: strict. Each one is an error an application saw.", snap.Counters["stale_refusals"])
 	counter("claim_grace_reads_total", "Reads answered from a completeness claim the router could not re-read, allowed by router.claim_grace. Any value above zero means the archive was unreachable and this router answered anyway.", snap.Counters["claim_grace_reads"])
+	counter("id_checks_skipped_total", "Inserted _ids not asked of the archive because they lie above the namespace's _id ceiling, which the evictor keeps.", snap.Counters["id_checks_skipped"])
 	// The first thing worth paging on, and it was readable only from the
 	// dashboard: an alert cannot be written against a page somebody has to open.
 	counter("panics_total", "Client connections closed by a recovered panic. Any value above zero is a defect, with a stack in the log.", snap.Counters["panics"])

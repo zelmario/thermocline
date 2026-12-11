@@ -170,7 +170,10 @@ anything, and names the ones the numbers contradict:
     short of the claim.
 
 Warm the namespace, or clear the claim with `cline watermark --ns <ns> --clear`
-and let the warmer record it again. The counting is bounded by `--count-for`,
+and let the warmer record it again. Clear it in either case when the restore
+lost documents the archive holds: the same row carries the `_id` ceiling, which
+lets an insert skip the archive's duplicate check and is only true while the
+evictor is the one removing documents. See `docs/watermark.md`. The counting is bounded by `--count-for`,
 and a claim the budget does not reach is reported as unchecked rather than
 passed over, because a claim not checked is a claim that stands.
 

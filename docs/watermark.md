@@ -179,3 +179,33 @@ Two more rules the warmer follows:
 bin/cline warmer --config cline.yaml --dry-run   # report, copy nothing
 bin/cline warmer --config cline.yaml             # fill, then exit
 ```
+
+## The _id ceiling
+
+Every insert into a tiered collection has to know whether the archive already
+holds one of its `_id` values, because the fast tier's own `_id` index cannot
+see a document that was evicted. That check is a query to the archive, and on a
+loaded archive it was most of an insert's time: 70% on Hetzner at 64 to 256
+plgm workers, measured on 2026-12-11.
+
+The same row carries an `idCeiling`, the largest numeric and the largest
+ObjectId `_id` either tier held when the evictor last swept:
+
+    { _id: "shop.orders", completeFrom: ..., idCeiling: { number: NumberLong(8812345), objectId: ObjectId("...") } }
+
+An `_id` can be in the archive and not in the fast tier for two reasons only:
+the archive was adopted with it, or the evictor removed it from the fast tier.
+The evictor raises the ceiling before every sweep, waits for proxies to re-read
+it, and never removes a document above it. So an inserted `_id` above the
+ceiling has nothing to find in the archive, and the proxy does not ask.
+`thermocline_id_checks_skipped_total` counts those.
+
+Only numbers and ObjectIds have a ceiling. Those are the `_id` types an
+application generates in increasing order, and neither compares by collation.
+A Decimal128 on either side is never skipped.
+
+**It assumes the fast tier loses documents only through the evictor.** Restore
+the fast tier from a backup and documents mirrored after that backup are in the
+archive alone, possibly above the ceiling. Clear the row with
+`cline watermark --ns <ns> --clear` as part of that restore: it withdraws the
+claim and the ceiling together, and the next sweep records a new ceiling.
