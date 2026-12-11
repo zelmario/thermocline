@@ -37,6 +37,16 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 rsh() { local i; for i in 1 2 3; do ssh -o ConnectTimeout=10 "$BOX" "$@" && return 0; sleep 3; done; return 1; }
+# A long step runs detached on the box and leaves its status in a file. rsh
+# retries a command whose ssh dropped, so an hour-long step run through it was
+# started three times when this host slept on 2026-12-11, and the cycle failed
+# with a clean shop. Poll for the status instead.
+rlong() {
+  local name=$1; shift
+  rsh "rm -f ~/$name.rc; setsid nohup bash -c '( $* ); echo \$? > ~/$name.rc' </dev/null >/dev/null 2>&1 &" || return 1
+  until rsh "test -f ~/$name.rc"; do sleep 30; done
+  return "$(rsh "cat ~/$name.rc")"
+}
 say() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
 
 # The in-node list is psweep's own default, read from the script so the two
@@ -109,7 +119,7 @@ while :; do
 
   # 4. Two applications through two proxies. boxhostsweep has just shipped this
   # tree, with bin/store, to the box.
-  rsh "cd ~/thermocline && NODE=$NODE FOR=$SHARED_FOR bash test/store/shared.sh > ~/quiet-shared.out 2>&1"
+  rlong quiet-shared "cd ~/thermocline && NODE=$NODE FOR=$SHARED_FOR bash test/store/shared.sh > ~/quiet-shared.out 2>&1"
   rc=$?
   ops=$(rsh "grep -hoE '[0-9]+ operations' ~/quiet-shared.out | tail -2 | tr '\n' ' '" 2>/dev/null)
   [ $rc = 0 ] || { rsh "grep -E 'VIOLATION|FAIL|ERROR|panic' ~/quiet-shared.out | head -20"; keep shared; }
