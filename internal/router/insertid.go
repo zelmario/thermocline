@@ -237,10 +237,8 @@ func (r *Router) archivedIDClashesNow(ctx context.Context, ns string, docs []bso
 // fastTierAlreadyHas reports which of the batch's positions carry an _id the
 // fast tier already has, so mongod can answer for them.
 //
-// Named apart from fastTierHolds next door, which answers the same question for
-// one document and is only ever used to skip work: this one decides whether a
-// client is told its insert failed, so an error here has to stop the insert
-// rather than be read as "not held".
+// It decides whether a client is told its insert failed, so an error here has
+// to stop the insert rather than be read as "not held".
 func (r *Router) fastTierAlreadyHas(ctx context.Context, ns string, ids bson.A, at map[string][]int) (map[int]bson.RawValue, error) {
 	db, coll := splitNS(ns)
 	cur, err := r.hot.Database(db).Collection(coll).Find(ctx,

@@ -341,19 +341,6 @@ func (c *conn) guardSortedFindAndModify(ctx context.Context, msg *wire.Message, 
 	return nil, false
 }
 
-// fastTierHolds reports whether the fast tier already has this document.
-//
-// Only ever used to skip work. A false answer costs a copy-up that turns out to
-// be unnecessary, which is what would have happened anyway, so an error here is
-// reported as "not held" and the caller carries on.
-func (r *Router) fastTierHolds(ctx context.Context, ns string, id bson.RawValue) bool {
-	db, coll := splitNS(ns)
-	err := r.hot.Database(db).Collection(coll).
-		FindOne(ctx, bson.D{{Key: "_id", Value: id}},
-			options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}})).Err()
-	return err == nil
-}
-
 // unwaitedCandidates is how many of the archive's best matches are asked for,
 // so that one changed since the feeder's position can be passed over.
 const unwaitedCandidates = 8

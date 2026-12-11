@@ -2,11 +2,9 @@ package router
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/zelmario/thermocline/internal/meta"
@@ -116,22 +114,46 @@ func (r *Router) collatedArchiveClashNow(ctx context.Context, ns string, idx uni
 // value other than vals for the index, which is what makes its archived copy
 // stale. A document it does not hold, one it holds with the value, and a
 // question that could not be asked are all false.
+//
+// One read answers both halves, "is it there" and "with this value", over the
+// same document. They were two reads, and an eviction between them made the
+// second find nothing, which read as "held with another value": the archived
+// copy was passed over as stale and the second spelling was accepted. Measured
+// on 2026-12-10 in the two-application shop: the evictor removed the order
+// holding "Ref004206" at 23:01:24.607 and "ref004206" was inserted at .616.
+// That is the eviction the 2026-09-28 fix below was written for, reached
+// through the check it added.
 func (r *Router) fastTierMovedOff(ctx context.Context, ns string, idx uniqueIndex, vals []any, id bson.RawValue) bool {
-	if !r.fastTierHolds(ctx, ns, id) {
-		return false
-	}
-	holds := bson.D{{Key: "_id", Value: id}}
+	held := bson.D{}
 	for i, f := range idx.fields {
-		holds = append(holds, eqKey(f, vals[i]))
+		held = append(held, eqKey(f, vals[i]))
 	}
 	if scope := indexScope(idx); len(scope) > 0 {
-		holds = append(holds, bson.E{Key: "$and", Value: scope})
+		held = append(held, bson.E{Key: "$and", Value: scope})
+	}
+	only := bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: 1}}}}
+	pipeline := bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "_id", Value: id}}}},
+		bson.D{{Key: "$facet", Value: bson.D{
+			{Key: "there", Value: bson.A{only}},
+			{Key: "held", Value: bson.A{bson.D{{Key: "$match", Value: held}}, only}},
+		}}},
 	}
 	db, coll := splitNS(ns)
-	err := r.hot.Database(db).Collection(coll).FindOne(ctx, holds,
-		options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}}).
-			SetCollation(collationFromSpec(idx.collation))).Err()
-	return errors.Is(err, mongo.ErrNoDocuments)
+	cur, err := r.hot.Database(db).Collection(coll).Aggregate(ctx, pipeline,
+		options.Aggregate().SetCollation(collationFromSpec(idx.collation)))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = cur.Close(context.WithoutCancel(ctx)) }()
+	var out struct {
+		There []bson.Raw `bson:"there"`
+		Held  []bson.Raw `bson:"held"`
+	}
+	if !cur.Next(ctx) || cur.Decode(&out) != nil {
+		return false
+	}
+	return len(out.There) > 0 && len(out.Held) == 0
 }
 
 // collatedClashFilter is what collatedArchiveClash asks the archive: live

@@ -783,6 +783,36 @@ from that event's cluster time.
 
 Nothing joins **Open**: both are closed with checks.
 
+## 2026-12-10: the 2026-09-28 fix had the same window inside it
+
+**The quiet period's first cycle found a reference accepted twice again.** In
+the first hour of two applications through two proxies, "ref004206" was
+accepted beside an archived "Ref004206", once in about 6,800 attempts to reuse
+a reference. The client was told its insert succeeded, which is the defect;
+the shop then deleted the order, and its stream consumer reported an order
+placed and cancelled that nobody placed, which is the shop seeing it.
+
+The fast tier's oplog shows the order. The evictor removed the order holding
+"Ref004206" at 23:01:24.607, in a batch of 13, and the second spelling was
+inserted at .616. The 2026-09-28 fix passes over an archive match only when
+the fast tier holds that document with another value, and it asked that in two
+reads: does the fast tier hold the document, then does it hold it with this
+value. The eviction landed between them, the second read found nothing, and
+nothing read as "held with another value". The archived copy was passed over as
+stale and nothing refused the insert.
+
+Both halves are now one aggregate over the one document, `$facet` on its
+`_id`, so an eviction is either before the read or after it. The helper that
+asked the first half described itself as "only ever used to skip work", and it
+was deciding whether a client could take a key; it had no other caller and is
+gone. Its two siblings in the registry read the fast tier and then the archive,
+which an eviction cannot fool, since the archive keeps what the fast tier
+loses. `testkeys` passes, 132 checks, and fails four with the check forced to
+"moved off". The race itself has no deterministic check: the window was
+milliseconds, and the fix removes it rather than narrows it.
+
+This was a product defect, so the quiet period's clock starts again.
+
 ## What is accepted, and needs no work
 
 Thirty-nine of the forty-seven entries in `docs/limitations.md` are one of these
