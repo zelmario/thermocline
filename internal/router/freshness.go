@@ -229,13 +229,30 @@ func (r *Router) poll(ctx context.Context) {
 // Measured on testfresh: a merged read that should have merged never did,
 // while the same read under a mutant that skipped the check merged every time.
 // Using the position keeps the poller going, as waiting on it does.
+//
+// A reading the poller left behind when it stopped is as old as the quiet
+// before this read, and the oplog window it opens reaches back that far: a
+// delete in the namespace seconds ago sent a merged read back to the wait
+// although mirroring was long past it. Measured on testfresh beside five
+// other suites, one run in three. So a reading older than positionFresh is
+// asked again here rather than used.
 func (r *Router) recentPosition(ctx context.Context) reading {
 	r.ckptCache.mu.Lock()
 	r.ckptCache.used = time.Now()
+	stale := !r.ckptCache.fetched.IsZero() && time.Since(r.ckptCache.fetched) > positionFresh
 	r.ckptCache.mu.Unlock()
 	r.startPolling(ctx)
+	if stale {
+		got := r.readPosition(ctx)
+		r.ckptCache.publish(got)
+		return got
+	}
 	return r.mirroredThrough(ctx)
 }
+
+// positionFresh is how old a cached reading recentPosition still uses: four
+// of the slowest polls, so a running poller's reading is always taken.
+const positionFresh = 4 * checkpointPollMax
 
 // startPolling makes sure the poller is running.
 func (r *Router) startPolling(ctx context.Context) {
