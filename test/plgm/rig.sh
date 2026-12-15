@@ -15,6 +15,8 @@
 #   COLD_POOL=32 ARM=tc ...                the router at most 32 connections per archive member
 #   ARCHIVE_READS=32 ARM=tc ...            router.archive_read_concurrency: 32
 #   ARCHIVE_WAIT=15s ARM=tc ...            router.archive_wait: 15s
+#   FEEDER_V=1 ARM=tc ...                  the feeder at debug, which logs its mirroring pace
+#   ROUTER_V=1 ARM=tc ...                  the router at debug, which says why a read did not merge
 #   DIST=recent RECENT=95 RECENT_WINDOW=30d ...
 #                                          plgm v7.5.0's recent pattern: 95% of finds and
 #                                          updates reach the last 30 days, the rest uniform;
@@ -224,24 +226,34 @@ fi
 
 start() { # start the daemons; adopt the namespace on a fresh start
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  docker exec -d "$NODE" bash -c "$X feeder --config $CFG --log-file /root/plgmbench-f.log"
+  docker exec -d "$NODE" bash -c "$X feeder --config $CFG --log-file /root/plgmbench-f.log ${FEEDER_V:+-v}"
   sleep 3
-  docker exec -d "$NODE" bash -c "$X router --config $CFGR --log-file /root/plgmbench-r.log"
+  docker exec -d "$NODE" bash -c "$X router --config $CFGR --log-file /root/plgmbench-r.log ${ROUTER_V:+-v}"
   for _ in $(seq 30); do msh "$RT" "db.adminCommand({ping: 1}).ok" 2>/dev/null | grep -q 1 && break; sleep 1; done
   if [ "${KEEPHOT:-0}" != 1 ] || [ "$MODE" = warm ]; then
     docker exec "$NODE" $X watermark --config $CFG --ns $DB.orders --complete-from "$t0" >> "$OUT/watermark.out" 2>&1
   fi
-  docker exec -d "$NODE" bash -c "$X evictor --config $CFG --log-file /root/plgmbench-e.log"
   # plgm opens with a read of the key range, which the router answers from the
   # archive only once mirroring has caught up. A reset that deleted the last
   # run's inserts from the fast tier leaves the feeder that many deletes
   # behind, and the read was refused at five seconds. Both ends: the newest
   # key the fast tier answers alone, the oldest only the archive holds.
+  local ready=
   for _ in $(seq 120); do
-    msh "$RT" "const c = db.getSiblingDB('$DB').orders; print(c.find({}, {_id: 1}).sort({_id: -1}).limit(1).toArray().length + c.find({}, {_id: 1}).sort({_id: 1}).limit(1).toArray().length)" 2>/dev/null | grep -qx 2 && return
+    msh "$RT" "const c = db.getSiblingDB('$DB').orders; print(c.find({}, {_id: 1}).sort({_id: -1}).limit(1).toArray().length + c.find({}, {_id: 1}).sort({_id: 1}).limit(1).toArray().length)" 2>/dev/null | grep -qx 2 && { ready=1; break; }
     sleep 5
   done
-  t "start: the router still refuses a read of the key range after ten minutes"
+  [ -n "$ready" ] || t "start: the router still refuses a read of the key range after ten minutes"
+  # The reset's deletes reach the archive as tombstones, and the evictor
+  # raises its _id ceiling over them, while plgm inserts from RECORDS+1 again:
+  # every insert was below the ceiling and asked the archive (id_checks_skipped
+  # 0), where an application whose _ids grow skips that read. Once mirroring
+  # has caught up, the tombstones go and the ceiling comes back to RECORDS,
+  # before the evictor starts and raises it from there.
+  if [ -n "$ready" ] && [ "${KEEPHOT:-0}" = 1 ] && [ "$MODE" != warm ]; then
+    msh "$COLD" "db.getSiblingDB('$DB').orders.deleteMany({_id: {\$gt: $RECORDS}}); db.getSiblingDB('$META').watermarks.updateOne({_id: '$DB.orders', 'idCeiling.number': {\$gt: $RECORDS}}, {\$set: {'idCeiling.number': NumberLong($RECORDS)}})" >/dev/null
+  fi
+  docker exec -d "$NODE" bash -c "$X evictor --config $CFG --log-file /root/plgmbench-e.log"
 }
 
 if [ "$MODE" = warm ]; then
