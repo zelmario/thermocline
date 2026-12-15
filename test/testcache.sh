@@ -439,8 +439,11 @@ else
 fi
 C 'db.getSiblingDB(process.env.TC_META).cacheadvice.deleteMany({})' >/dev/null
 startRouter $OFFCFG
+# With the cache off the advisor observes one parameter set in eight, chosen by
+# a hash of the command (cache.Sampled), so one country would be seen one run
+# in eight. Sixty-four leave one chance in 5,000 that none is: (7/8)^64.
 for _ in $(seq 1 4); do
-  R "db.getSiblingDB(process.env.TC_DB).$NS.countDocuments({country:'BR'})" >/dev/null
+  R "const c = db.getSiblingDB(process.env.TC_DB).$NS; for (let i = 0; i < 64; i++) c.countDocuments({country: 'X' + i})" >/dev/null
   sleep 1
 done
 stopDaemons

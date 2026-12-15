@@ -243,6 +243,10 @@ type Router struct {
 	// the recommendation is what a decision to turn caching on should be made
 	// from. See package cache.
 	advisor *cache.Advisor
+	// advisorEvery is the share of reads the advisor observes, one parameter
+	// set in every advisorEvery: advisorSample with the cache off, 1 (or 0,
+	// the same) with it on, when every read is looked up anyway.
+	advisorEvery uint64
 
 	// nextConnID names connections, which is the identity a cached answer is
 	// keyed by while authentication is proxied.
@@ -478,6 +482,13 @@ func (r *Router) enableCache() {
 	}
 
 	if !r.cfg.Cache.Enabled {
+		// With nothing cached, the advisor only answers "would it be worth
+		// it", and one parameter set in advisorSample answers that. See
+		// cache.Sampled.
+		if r.advisor != nil {
+			r.advisorEvery = advisorSample
+			r.advisor.SampleEvery(advisorSample)
+		}
 		if r.advisor == nil {
 			r.log.Info("query cache off, and not measuring either",
 				"note", "set router.cache.measure to have it say what caching would be worth")

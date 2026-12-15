@@ -186,6 +186,10 @@ func (c *conn) identity() string {
 	return "conn:" + strconv.FormatUint(c.id, 10)
 }
 
+// advisorSample is how many parameter sets the advisor stands for each one it
+// observes while the cache is off. See cache.Sampled.
+const advisorSample = 8
+
 // cacheLookup answers from the cache when it can, before any guard runs: a
 // stored answer is the whole answer, and re-deciding completeness for it would
 // be deciding about a read that is not happening.
@@ -195,6 +199,14 @@ func (c *conn) cacheLookup(ctx context.Context, msg *wire.Message, name, db stri
 	}
 	cmd, err := msg.CommandDoc()
 	if err != nil {
+		return nil, false
+	}
+	switch name {
+	case "find", "count", "distinct", "aggregate":
+	default:
+		return nil, false
+	}
+	if c.r.cache == nil && !cache.Sampled(cmd, c.r.advisorEvery) {
 		return nil, false
 	}
 	ns, ok := cacheableRead(name, cmd, db)

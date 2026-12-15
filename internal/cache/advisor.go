@@ -93,6 +93,10 @@ type Advisor struct {
 	// cached is the last ranking worked out, and when. See Report.
 	cached   []Advice
 	cachedAt time.Time
+
+	// every is the share of parameter sets observed, one in every: see
+	// SampleEvery. 1 when the advisor sees everything.
+	every uint64
 }
 
 // NewAdvisor returns an advisor bounded to maxShapes query shapes, each
@@ -104,7 +108,18 @@ func NewAdvisor(maxShapes, maxParams int, maxTTL time.Duration) *Advisor {
 		maxParams: maxParams,
 		maxTTL:    maxTTL,
 		now:       time.Now,
+		every:     1,
 	}
+}
+
+// SampleEvery has the advisor stand for a router that observes one parameter
+// set in every n, chosen by Sampled, and scales what it counts back up when it
+// reports. Set before the first Observe.
+func (a *Advisor) SampleEvery(n uint64) {
+	if n < 1 {
+		n = 1
+	}
+	a.every = n
 }
 
 // Housekeeping reports whether a namespace belongs to MongoDB or to Thermocline
@@ -272,8 +287,8 @@ func (a *Advisor) Report(limit int) []Advice {
 				Stable:     stable,
 				Suggested:  suggested,
 				Changes:    p.changes,
-				Params:     len(s.params),
-				Repeats:    s.repeats,
+				Params:     len(s.params) * int(a.every),
+				Repeats:    s.repeats * a.every,
 			})
 		}
 	}

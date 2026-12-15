@@ -345,3 +345,54 @@ func BenchmarkAdvisorEvictionPause(b *testing.B) {
 		})
 	}
 }
+
+// Sampling keeps or drops a parameter set whole: the same query with the same
+// values, in another session and with another batch size, gets the same
+// answer, and about one set in n is kept.
+func TestSampledKeepsAParameterSetWhole(t *testing.T) {
+	q := func(id int, lsid string, batch int32) bson.Raw {
+		b, _ := bson.Marshal(bson.D{
+			{Key: "find", Value: "orders"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: int64(id)}}},
+			{Key: "batchSize", Value: batch},
+			{Key: "lsid", Value: bson.D{{Key: "id", Value: lsid}}},
+			{Key: "$db", Value: "shop"},
+		})
+		return b
+	}
+	kept := 0
+	for id := 0; id < 8000; id++ {
+		a := Sampled(q(id, "one", 10), 8)
+		if b := Sampled(q(id, "two", 101), 8); a != b {
+			t.Fatalf("_id %d sampled %v in one session and %v in another", id, a, b)
+		}
+		if a {
+			kept++
+		}
+	}
+	if kept < 800 || kept > 1200 {
+		t.Fatalf("kept %d of 8000 parameter sets, want about 1000", kept)
+	}
+	if !Sampled(q(1, "one", 10), 1) {
+		t.Fatal("sampling one in one dropped a read")
+	}
+}
+
+// A sampled advisor reports counts as if it had seen every set.
+func TestSampledAdvisorScalesItsCounts(t *testing.T) {
+	a := NewAdvisor(100, 100, time.Hour)
+	a.SampleEvery(8)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		a.Observe("find shop.orders filter={_id:?}", "shop.orders", 7, 42)
+		now = now.Add(time.Minute)
+	}
+	r := a.Report(10)
+	if len(r) != 1 {
+		t.Fatalf("report has %d rows, want 1", len(r))
+	}
+	if r[0].Repeats != 16 || r[0].Params != 8 {
+		t.Fatalf("repeats %d params %d, want 16 and 8 for 2 and 1 seen at one in eight", r[0].Repeats, r[0].Params)
+	}
+}

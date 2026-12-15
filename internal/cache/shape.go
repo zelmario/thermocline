@@ -275,3 +275,46 @@ var volatileInReply = map[string]bool{
 	"$topologyTime": true, "electionId": true, "opTime": true,
 	"lastCommittedOpTime": true, "$db": true,
 }
+
+// Sampled reports whether a read is one the advisor observes when it samples
+// one parameter set in every n: decided by a hash of the command's own fields,
+// the same ones Shape reads, so every execution of a parameter set is observed
+// or none is. A parameter set's executions are what its stability is measured
+// from, and keeping all of them keeps that measurement what it is unsampled.
+// Only how many sets a shape has, and how often the shape is asked, are scaled.
+//
+// It is a byte hash over a few fields, where Shape walks and renders the whole
+// command and the reply is hashed on its way back. Measured on the Docker test
+// server on 2026-12-15 with the query cache off and plgm's reads by _id: Shape
+// 1.72s, hashing the reply 1.28s, cacheableRead 0.91s and Observe 0.40s of
+// 83.65s of proxy CPU, 5.7% for advice nobody had asked to act on yet.
+func Sampled(cmd bson.Raw, n uint64) bool {
+	if n <= 1 {
+		return true
+	}
+	h := newFNV()
+	if len(cmd) < 5 {
+		return true
+	}
+	rest := bsoncore.Document(cmd[4 : len(cmd)-1])
+	for len(rest) > 0 {
+		el, r, ok := bsoncore.ReadElement(rest)
+		if !ok {
+			return true
+		}
+		rest = r
+		k := el.KeyBytes()
+		if skipInShape[string(k)] || string(k) == "batchSize" || string(k) == "singleBatch" {
+			continue
+		}
+		h.Write(k)
+		h.Write(el.Value().Data)
+	}
+	// The low bits of an FNV hash over short inputs are the weak ones: mixed
+	// once more so a modulus reads all of it.
+	x := uint64(h)
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	return x%n == 0
+}

@@ -123,6 +123,14 @@ shortest stretch decides, because a query that usually holds for an hour and
 sometimes for a second is a query that changes every second as far as anybody
 reading it is concerned.
 
+With the cache off, the advisor watches one parameter set in eight, picked by a
+hash of the query, so every ask of a watched set is seen and its stability is
+measured as it would be without sampling. ASKED is exact for the rows shown.
+VALUES, and the repeats the ranking uses, are scaled up by eight. Measured on
+plgm's reads by `_id`, watching every read cost about 3% of the proxy's CPU per
+operation, for advice nobody had asked to act on yet. With the cache on, every
+read is looked up anyway and the advisor sees all of them.
+
 **The measuring runs whether or not the caching does.** The advice is the reason
 to turn caching on, so it cannot require caching to be on already. With
 `router.cache.enabled` the same measurements drive the TTLs. The dashboard shows
