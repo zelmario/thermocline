@@ -73,6 +73,7 @@ func (r *Router) writeMetrics(ctx context.Context, b *strings.Builder) {
 	gauge("live_bytes", "Bytes of documents the live cache holds now.", float64(snap.Counters["live_bytes"]))
 	counter("merged_reads_total", "Reads the fast tier could not prove complete, answered by merging its answer with the archive's instead of waiting for mirroring.", snap.Counters["merged_reads"])
 	counter("merge_fallbacks_total", "Merged reads the fast tier's oplog sent back to the freshness wait, because a document the archive returned had changed since the feeder's position.", snap.Counters["merge_fallbacks"])
+	counter("merge_fast_rereads_total", "Merged reads whose fast tier half was asked again in one batch, because the client's first batch held only part of it.", snap.Counters["merge_fast_rereads"])
 	counter("point_reads_unwaited_total", "Reads by _id answered from the archive without the freshness wait, because the fast tier's oplog showed no delete of that document waiting to be mirrored.", snap.Counters["point_reads_unwaited"])
 	counter("point_wait_no_window_total", "Reads by _id sent to the full freshness wait because the feeder's position or the fast tier's cluster time was not known.", snap.Counters["point_wait_no_window"])
 	counter("point_wait_not_clear_total", "Reads by _id sent to the full freshness wait because the fast tier's oplog did not clear the document of a delete waiting to be mirrored.", snap.Counters["point_wait_not_clear"])

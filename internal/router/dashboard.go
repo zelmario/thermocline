@@ -206,6 +206,7 @@ func (r *Router) SnapshotAll() Snapshot {
 			"fam_claimed":                 r.Stats.FamClaimed.Load(),
 			"merged_reads":                r.Stats.MergedReads.Load(),
 			"merge_fallbacks":             r.Stats.MergeFallbacks.Load(),
+			"merge_fast_rereads":          r.Stats.MergeFastRereads.Load(),
 			"superseded_cursors":          r.Stats.SupersededCursors.Load(),
 			"panics":                      r.Stats.Panics.Load(),
 			"refused":                     r.Stats.Refused.Load(),

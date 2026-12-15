@@ -319,6 +319,68 @@ H "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})
 sleep 1
 C "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})" >/dev/null
 
+echo "== an unsorted read with a limit merged too, its rest served by getMore =="
+# A find with a limit and no sort merges as well: MongoDB promises no order,
+# so any limit current matches are its answer. Drivers send such a find with a
+# first batch smaller than the limit (the Go driver's limit 20 batch size 10),
+# so the merge serves the rest from a cursor of the router's own. See
+# mergedread.go. Same shape as above: thirty orders only the archive holds,
+# five new ones written through the router.
+H "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$NS.insertMany(Array.from({length:30},(_,k)=>({_id:700+k, n:700+k, grp:'u'})))" >/dev/null
+sleep 3
+R "db.getSiblingDB(process.env.TC_DB).$NS.insertMany(Array.from({length:5},(_,k)=>({_id:740+k, n:740+k, grp:'u'})))" >/dev/null
+for _ in $(seq 1 60); do
+  [ "$(C "print(db.getSiblingDB(process.env.TC_DB).$NS.countDocuments({_id:{\$gte:740,\$lt:745}}))")" = "5" ] && break
+  sleep 0.5
+done
+snapCtr() { curl -s http://127.0.0.1:$PDASH/api/snapshot | grep -o "\"$1\"[: ]*[0-9]*" | grep -o '[0-9]*$'; }
+# What a read returns, as distinct current matches: how many, how many are
+# not orders of the group, how many repeat.
+UQ() { R "const c = db.getSiblingDB(process.env.TC_DB).$NS;
+  const got = c.find({grp:'u'}).limit($1).batchSize($2).toArray();
+  const ids = got.map(d => d._id), uniq = new Set(ids);
+  const bad = got.filter(d => d.grp !== 'u' || d.n !== d._id || !((d._id >= 700 && d._id < 730) || (d._id >= 740 && d._id < 745))).length;
+  print(got.length + ' bad=' + bad + ' dup=' + (ids.length - uniq.size));"; }
+M0=$(mergedCount); RR0=$(snapCtr merge_fast_rereads)
+chk "limit 8 in batches of 3: eight current matches" "8 bad=0 dup=0" "$(UQ 8 3)"
+WHYU=$(grep 'not merging this read' $LOGDIR/fresh_r.log 2>/dev/null | grep "ns=$TC_DB.$NS" | tail -1 | grep -o 'why=.*' | cut -c1-200)
+WHYW=$(grep 'oplog window could not be checked' $LOGDIR/fresh_r.log 2>/dev/null | tail -1 | grep -o 'why=.*' | cut -c1-260)
+[ -n "$WHYW" ] && WHYU="$WHYU | window: $WHYW"
+chk "  and it was a merge, not the wait"           "true" \
+    "$([ $(( $(mergedCount) - ${M0:-0} )) -ge 1 ] && echo true || echo "false (${M0:-?} -> $(mergedCount)) ${WHYU:-no reason logged}")"
+# More than the group holds: the answer is every match, so the fast tier's
+# part beyond its first batch is read again.
+chk "limit 50 in batches of 3: all thirty-five"     "35 bad=0 dup=0" "$(UQ 50 3)"
+chk "  the fast tier's half read again in one batch" "true" \
+    "$([ $(( $(snapCtr merge_fast_rereads) - ${RR0:-0} )) -ge 1 ] && echo true || echo false)"
+# An archived order changed through the router reads back changed, never as
+# the archive's copy beside the fast tier's.
+GOTU=$(R "const c = db.getSiblingDB(process.env.TC_DB).$NS; c.updateOne({_id:705},{\$set:{n:905}});
+  const d = c.find({grp:'u'}).limit(50).batchSize(3).toArray().filter(d => d._id === 705);
+  print(d.length + ':' + (d[0] ? d[0].n : '-'))")
+chk "an archived order changed a moment ago comes back once, changed" "1:905" "$GOTU"
+SR0=$(staleReads)
+BACK=$(R "
+  const c = db.getSiblingDB(process.env.TC_DB).$NS;
+  let back = 0;
+  for (let i = 710; i < 720; i++) {
+    c.deleteOne({_id:i});
+    const ids = c.find({grp:'u'}).limit(50).batchSize(4).toArray().map(d=>d._id);
+    if (ids.includes(i)) back++;
+  }
+  print(back);")
+SR1=$(staleReads)
+ADMITTED=$(( ${SR1:-0} - ${SR0:-0} ))
+echo "      ${BACK:-?} of ten deleted archived orders came back in an unsorted merged read, and the router admitted $ADMITTED stale read(s)"
+chk "a deleted archived order comes back only if admitted (unsorted)" "true" \
+    "$(awk -v m="${BACK:-x}" -v a="$ADMITTED" 'BEGIN{print (m ~ /^[0-9]+$/ && m+0 <= a+0) ? "true" : "false"}')"
+sleep 1
+H "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})" >/dev/null
+sleep 1
+C "db.getSiblingDB(process.env.TC_DB).$NS.deleteMany({_id:{\$gte:700,\$lt:800}})" >/dev/null
+
 echo "== every deleted document that comes back is one the router admitted =="
 # The section above asks the question once. This asks it eight times, through
 # both of the paths a delete can take, and counts.

@@ -356,6 +356,9 @@ type Stats struct {
 	// waiting for mirroring, and MergeFallbacks those the oplog sent back to
 	// the wait. See mergedread.go.
 	MergedReads, MergeFallbacks atomic.Int64
+	// MergeFastRereads counts merged reads whose fast tier half was asked
+	// again in one batch, the client's first batch holding only part of it.
+	MergeFastRereads atomic.Int64
 	// SupersededCursors counts fast tier cursors closed because the archive's
 	// answer replaced the one they belonged to. See superseded.go.
 	SupersededCursors atomic.Int64

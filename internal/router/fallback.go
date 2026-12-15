@@ -160,6 +160,9 @@ type archiveCursor struct {
 	// pinned is a cursor the client opened with noCursorTimeout, which is
 	// not reaped for idling. See tieredRead.pinned.
 	pinned bool
+	// rest, when cur is nil, is an answer the router built itself and
+	// serves a batch at a time: a merged read larger than its first batch.
+	rest bson.A
 }
 
 // read pulls the next batch under the cursor's own lock.
@@ -168,6 +171,12 @@ func (ac *archiveCursor) read(ctx context.Context, size int) (bson.A, bool, erro
 	defer ac.mu.Unlock()
 	if ac.closed {
 		return bson.A{}, false, nil
+	}
+	if ac.cur == nil {
+		n := min(size, len(ac.rest))
+		batch := ac.rest[:n:n]
+		ac.rest = ac.rest[n:]
+		return batch, len(ac.rest) > 0, nil
 	}
 	return readBatch(ctx, ac.cur, size)
 }
@@ -180,7 +189,10 @@ func (ac *archiveCursor) close(ctx context.Context) {
 		return
 	}
 	ac.closed = true
-	_ = ac.cur.Close(ctx)
+	ac.rest = nil
+	if ac.cur != nil {
+		_ = ac.cur.Close(ctx)
+	}
 }
 
 // cursorRegistry hands out ids for cursors this router owns rather than the

@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -36,9 +37,14 @@ import (
 // The merge needs the top N of each side to give the top N of both, which holds
 // because a document in the overall top N is in the top N of whichever side
 // holds it, and a document on both sides is the same untouched document. It is
-// attempted only where that reasoning is complete: a sorted find with a limit,
-// no skip, no collation or hint, a projection that keeps _id and the sort keys,
+// attempted only where that reasoning is complete: a find with a limit, no
+// skip, no collation or hint, a projection that keeps _id and the sort keys,
 // and sort values of one type bracket. Anything else takes the ordinary path.
+//
+// A find with a limit and no sort merges as well. Measured on the box at 256
+// plgm workers, the archive held to 1,000 IOPS: 12,119 reads of a week a year
+// back, limit 20 and no sort, waited 904ms each for mirroring, a third of all
+// the time clients spent in the router, while the feeder kept up.
 
 // mergeMaxLimit bounds the reads merged, so both answers fit one batch.
 const mergeMaxLimit = 100
@@ -55,6 +61,10 @@ var mergeCmdKeys = map[string]bool{
 type mergePlan struct {
 	limit int
 	sort  []mergeSortKey
+	// batchSize is the first batch the client asked for, -1 when it did not;
+	// singleBatch closes the cursor after it.
+	batchSize   int
+	singleBatch bool
 }
 
 type mergeSortKey struct {
@@ -70,7 +80,7 @@ func mergePlanOf(cmd bson.Raw) (mergePlan, bool) {
 		return p, false
 	}
 	var proj bson.Raw
-	batchSize := -1
+	p.batchSize = -1
 	for _, e := range elems {
 		k, v := e.Key(), e.Value()
 		if !mergeCmdKeys[k] {
@@ -89,10 +99,16 @@ func mergePlanOf(cmd bson.Raw) (mergePlan, bool) {
 			}
 		case "batchSize":
 			n, ok := intOf(v)
+			if !ok || n < 0 {
+				return p, false
+			}
+			p.batchSize = n
+		case "singleBatch":
+			b, ok := v.BooleanOK()
 			if !ok {
 				return p, false
 			}
-			batchSize = n
+			p.singleBatch = b
 		case "readConcern":
 			if !mergeReadConcern(v) {
 				return p, false
@@ -125,10 +141,11 @@ func mergePlanOf(cmd bson.Raw) (mergePlan, bool) {
 			proj = d
 		}
 	}
-	if p.limit == 0 || p.limit > mergeMaxLimit || len(p.sort) == 0 {
-		return p, false
-	}
-	if batchSize >= 0 && batchSize < p.limit {
+	// No sort is a merge too, and a simpler one: MongoDB promises no order
+	// for it, so any limit documents that match are its answer, and the two
+	// sides' current matches cut to the limit are such a set. mergeSorted
+	// keeps them in the order it was given them, the fast tier's first.
+	if p.limit == 0 || p.limit > mergeMaxLimit {
 		return p, false
 	}
 	return p, keepsSortKeys(proj, p.sort)
@@ -258,7 +275,15 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 	}
 	plan, ok := mergePlanOf(cmd)
 	if !ok {
-		return no("not a sorted find with a limit this can merge")
+		// The fields it carried, since which one stopped it is the question
+		// this line is read for.
+		var keys []string
+		if elems, err := cmd.Elements(); err == nil {
+			for _, e := range elems {
+				keys = append(keys, e.Key()+"="+e.Value().String())
+			}
+		}
+		return no("not a find with a limit this can merge: " + strings.Join(keys, " "))
 	}
 	// A read that got here needed the archive. See mergeScore.
 	c.r.noteMerge(ns, 2)
@@ -276,7 +301,13 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 	}
 	fastID, _ := cur.Lookup("id").AsInt64OK()
 	fast, ok := rawBatch(cur.Lookup("firstBatch"))
-	if !ok || len(fast) > plan.limit || (fastID != 0 && len(fast) < plan.limit) {
+	// The client asked for a first batch smaller than its limit, so the fast
+	// tier's top N is only partly in hand. The rest is on a cursor that
+	// belongs to the client's account, which mongod will not let this
+	// router's continue. See finishMerge, which reads it again only when the
+	// answer needs it.
+	partial := ok && fastID != 0 && len(fast) < plan.limit && plan.batchSize >= 0 && len(fast) <= plan.batchSize
+	if !ok || len(fast) > plan.limit || (fastID != 0 && len(fast) < plan.limit && !partial) {
 		// Not the fast tier's whole top N, so not something to merge.
 		return no("the fast tier's batch is not its whole top N")
 	}
@@ -290,7 +321,7 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 			return no(why)
 		}
 		db, _ := splitNS(ns)
-		return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, fastID, archived, t0)
+		return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, t0)
 	}
 
 	got := c.r.recentPosition(ctx)
@@ -351,12 +382,20 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 		}
 	}
 
-	return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, fastID, archived, t0)
+	return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, t0)
 }
 
 // finishMerge merges the two halves of a merged read and builds its reply.
+//
+// partial says fast is only the fast tier's first batch. Unsorted, that is
+// enough when it and the archive's answer hold limit documents between them,
+// since any limit current matches are the answer. Otherwise, and always when
+// sorted, the fast tier is asked again for its whole top N, on this router's
+// account: the client was allowed this find a moment ago. Asking every time
+// cost the fast tier's primary 110 disk reads a second at 64 plgm workers,
+// the copied-up documents of a week a year back lying all over its disk.
 func (c *conn) finishMerge(ctx context.Context, ns, db string, msg, reply *wire.Message, rdoc bson.Raw,
-	plan mergePlan, fast []bson.Raw, fastID int64, archived []bson.Raw, t0 time.Time) (*wire.Message, bool) {
+	plan mergePlan, fast []bson.Raw, partial bool, fastID int64, archived []bson.Raw, t0 time.Time) (*wire.Message, bool) {
 	no := func(why string) (*wire.Message, bool) {
 		c.log.Debug("not merging this read", "ns", ns, "why", why)
 		return nil, false
@@ -365,12 +404,39 @@ func (c *conn) finishMerge(ctx context.Context, ns, db string, msg, reply *wire.
 	if !ok {
 		return no("the sort values are not of one bracket")
 	}
+	if partial && (len(plan.sort) > 0 || len(merged) < plan.limit) {
+		cmd, err := msg.CommandDoc()
+		if err != nil {
+			return no("unreadable")
+		}
+		all, aok := c.fastFindAll(ctx, cmd, plan.limit)
+		if !aok {
+			return no("the fast tier's top N could not be read in one batch")
+		}
+		c.r.Stats.MergeFastRereads.Add(1)
+		if merged, ok = mergeSorted(all, archived, plan); !ok {
+			return no("the sort values are not of one bracket")
+		}
+	}
 	if fastID != 0 {
 		// The fast tier holds a cursor for the rest of an answer nothing will
 		// read. See superseded.go.
 		c.dropSupersededCursor(ctx, rdoc, db)
 	}
-	out, err := cursorReply(reply.Header.RequestID, msg.Header.RequestID, 0, ns, "firstBatch", merged)
+	// A first batch smaller than the answer leaves the rest on a cursor of
+	// this router's, as mongod would leave it on one of its own. Drivers ask
+	// for that: the Go driver's find with a limit of 20 and a batch size of 10
+	// is two batches. The merge had refused such a read, and every one of them
+	// waited for mirroring instead.
+	first, id := bson.A(merged), int64(0)
+	if plan.batchSize >= 0 && plan.batchSize < len(merged) {
+		first = merged[:plan.batchSize:plan.batchSize]
+		if !plan.singleBatch {
+			cmd, _ := msg.CommandDoc()
+			id = c.r.cursors.add(&archiveCursor{ns: ns, owner: c.owner(cmd), rest: merged[plan.batchSize:]})
+		}
+	}
+	out, err := cursorReply(reply.Header.RequestID, msg.Header.RequestID, id, ns, "firstBatch", first)
 	if err != nil {
 		return no("the reply could not be built")
 	}
@@ -708,4 +774,33 @@ func rawValues(ids bson.A) ([]bson.RawValue, bool) {
 		out = append(out, v)
 	}
 	return out, true
+}
+
+// fastFindAll asks the fast tier, on this router's account, for a find's
+// first limit documents in one batch: the client's find with its batch size
+// replaced and its session fields left out.
+func (c *conn) fastFindAll(ctx context.Context, cmd bson.Raw, limit int) ([]bson.Raw, bool) {
+	elems, err := cmd.Elements()
+	if err != nil {
+		return nil, false
+	}
+	db, _ := lookupString(cmd, "$db")
+	if db == "" {
+		return nil, false
+	}
+	out := bson.D{}
+	for _, e := range elems {
+		switch e.Key() {
+		case "$db", "lsid", "$clusterTime", "txnNumber", "batchSize", "singleBatch", "$readPreference":
+			continue
+		}
+		out = append(out, bson.E{Key: e.Key(), Value: e.Value()})
+	}
+	out = append(out, bson.E{Key: "batchSize", Value: int32(limit)}, bson.E{Key: "singleBatch", Value: true})
+	raw, err := c.r.hot.Database(db).RunCommand(ctx, out).Raw()
+	if err != nil {
+		return nil, false
+	}
+	docs, ok := rawBatch(raw.Lookup("cursor", "firstBatch"))
+	return docs, ok && len(docs) <= limit
 }
