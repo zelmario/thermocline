@@ -84,7 +84,10 @@ func (f *Feeder) writeFlush(ctx context.Context, order []string,
 			}
 			// Only while this process holds the lease. See lease.Fence.
 			if f.hold != nil {
-				if err := f.hold.Fence(sc); err != nil {
+				fenceFrom := time.Now()
+				err := f.hold.Fence(sc)
+				f.pace.fence += time.Since(fenceFrom)
+				if err != nil {
 					_ = sess.AbortTransaction(context.WithoutCancel(sc))
 					return err
 				}
@@ -103,7 +106,9 @@ func (f *Feeder) writeFlush(ctx context.Context, order []string,
 				}
 				out[ns] = res
 			}
+			commitFrom := time.Now()
 			commitErr = commit(commitContext(sc), sess)
+			f.pace.commit += time.Since(commitFrom)
 			return commitErr
 		})
 		if commitErr != nil && sess == f.flushSess {

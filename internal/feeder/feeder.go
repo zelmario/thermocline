@@ -1192,6 +1192,8 @@ type mirrorPace struct {
 	asking   time.Duration // asking the archive what to suppress, before writing
 	bulk     time.Duration // the bulk writes themselves
 	prefetch time.Duration // reading the flush's documents into the archive's cache, beside asking
+	fence    time.Duration // inside bulk: the lease fence that opens the transaction
+	commit   time.Duration // inside bulk: committing the transaction
 	since    time.Time
 }
 
@@ -1253,6 +1255,8 @@ func (f *Feeder) reportRate() {
 		"asking_ms", f.pace.asking.Milliseconds(),
 		"bulk_ms", f.pace.bulk.Milliseconds(),
 		"prefetch_ms", f.pace.prefetch.Milliseconds(),
+		"fence_ms", f.pace.fence.Milliseconds(),
+		"commit_ms", f.pace.commit.Milliseconds(),
 		"elapsed_ms", elapsed.Milliseconds())
 	f.pace = mirrorPace{since: time.Now()}
 }
