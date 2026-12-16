@@ -134,21 +134,17 @@ func (c *conn) startPointSpec(ctx context.Context, msg *wire.Message, db string)
 	if err != nil {
 		return
 	}
-	// The command's values point into the client's message, which is reused
-	// for the next one, and the archive read can outlive this command when
-	// the fast tier answers first.
-	cmd := append(bson.Raw(nil), raw...)
-	coll, ok := stringField(cmd, "find")
+	coll, ok := stringField(raw, "find")
 	if !ok {
 		return
 	}
 	ns := db + "." + coll
-	fdoc, _ := cmd.Lookup("filter").DocumentOK()
+	fdoc, _ := raw.Lookup("filter").DocumentOK()
 	id, hasID := idFromFilter(fdoc)
 	if !hasID {
 		// A sorted read with a limit may be merged from both tiers instead.
-		// See mergespec.go.
-		c.startMergeSpec(ctx, cmd, db, ns, msg.Header.RequestID)
+		// See mergespec.go. A copy, for the reason below.
+		c.startMergeSpec(ctx, append(bson.Raw(nil), raw...), db, ns, msg.Header.RequestID)
 		return
 	}
 	// Only a filter that is the _id alone. The oplog check asks whether the
@@ -156,7 +152,16 @@ func (c *conn) startPointSpec(ctx context.Context, msg *wire.Message, db string)
 	// archive's copy wrong when the fast tier does not hold it. With more in the
 	// filter, the fast tier can hold it and not match, after an update the
 	// archive has not seen yet. See answerPointRead.
-	if !filterIsOnlyID(fdoc) || !speculates(c.r.specScore(ns).Load()) || inTransaction(cmd) {
+	if !filterIsOnlyID(fdoc) || !speculates(c.r.specScore(ns).Load()) || inTransaction(raw) {
+		return
+	}
+	// The command's values point into the client's message, which is reused
+	// for the next one, and the archive read can outlive this command when
+	// the fast tier answers first. Copied only here, once the read is to be
+	// asked ahead: copied first, it was an allocation on every find.
+	cmd := append(bson.Raw(nil), raw...)
+	fdoc, _ = cmd.Lookup("filter").DocumentOK()
+	if id, hasID = idFromFilter(fdoc); !hasID {
 		return
 	}
 	if _, honourable := archiveLevel(cmd); !honourable {
