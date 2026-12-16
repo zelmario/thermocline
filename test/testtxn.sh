@@ -434,7 +434,9 @@ OUT=$(TC_RP=$RP TC_CFG=$CFG TC_LOG=$LOGDIR/txn_r.log R "
   s.startTransaction();
   c.updateOne({_id:1},{\$inc:{bal:-100}}); c.insertOne({_id:2,ref:'r1'});
   require('child_process').execSync('kill -9 '+process.env.TC_RP+'; setsid cline router --config '+process.env.TC_CFG+' --log-file '+process.env.TC_LOG+' >/dev/null 2>&1 < /dev/null &');
-  sleep(3000);
+  // Until the new process listens, not a fixed three seconds: under a sweep
+  // its startup took 3.5s and the commit was refused a connection.
+  require('child_process').execSync('for i in \$(seq 300); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && exit 0; sleep 0.1; done; exit 1', {shell:'/bin/bash'});
   let commit='COMMITTED';
   try { s.commitTransaction(); } catch(e) { commit='COMMIT FAILED '+(e.codeName||e.message.substring(0,60)); }
   print(commit)")
