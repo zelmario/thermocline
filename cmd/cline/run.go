@@ -119,6 +119,7 @@ func runAll(args []string) error {
 	}
 
 	rlog := log.With("component", "router")
+	tuneRouterGC(rlog)
 	r := router.New(hot, cold, cfg.Router, rlog).WatchArchivePrimary(primary).WatchFastPrimary(fastPrimary)
 	if cfg.Router.LiveCache.Enabled && cfg.Router.LiveCache.StreamFrom == "secondary" {
 		stream, err := connect(ctx, cfg.Hot.URI, "hot", secondaryPreferred, appSuffix("live"))

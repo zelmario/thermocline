@@ -412,6 +412,24 @@ open files" at about five hundred clients, before the thousand-client warning
 the proxy itself prints, and well before mongod's connection limit, which is
 where this document says the wall is. The unit sets 65535 so that stays true.
 
+**On a host the proxy shares, cap its threads with `GOMAXPROCS`.** Go starts
+one scheduler thread per CPU the host has, and under load the idle ones spin
+looking for work. On a host of its own that spinning only uses CPU nobody
+else wanted. Beside mongod or the application, it takes CPU from them.
+Measured on the Docker box with every container on one 20-thread machine, plgm
+at 64 workers, interleaved with the default: the proxy's CPU per command went
+from 399us to 357us and 348us with `GOMAXPROCS=6`, and to 308us and 312us
+with `GOMAXPROCS=6` and `GOGC=400` together. Size it at about twice the cores
+the proxy uses at its busiest, so it has room for bursts. The proxy already sets
+`GOGC=400` itself unless the environment sets it: its live heap is tens of
+megabytes, and the collector at Go's default of 100 cost 7 to 13% of its CPU for
+about 55 MB of memory saved. The cap goes in the unit:
+
+```
+[Service]
+Environment=GOMAXPROCS=6
+```
+
 **`ProtectSystem=strict` is why `log.file` has to live under `/var/log/cline`.**
 The units make the whole filesystem read-only and name that one directory as
 writable. Point `log.file` somewhere else and the daemon starts and writes
