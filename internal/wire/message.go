@@ -47,6 +47,11 @@ type Header struct {
 type Message struct {
 	Header Header
 	Raw    []byte
+
+	// The command's name and database, read once. See CommandName.
+	named    bool
+	name, db string
+	nameErr  error
 }
 
 // Body returns the message payload after the header.
@@ -201,7 +206,20 @@ func readDoc(body []byte, pos, end int) (bson.Raw, error) {
 
 // CommandName returns the command's name, which is the first field of the
 // command document, and the database it targets.
+//
+// The answer is kept on the message: the router asks it three or four times
+// per command, and each asking walked the whole command document, 2% of its
+// CPU on plgm's mix. A message's bytes are never changed once it is built;
+// anything that rewrites a command builds a new Message.
 func (m *Message) CommandName() (name, db string, err error) {
+	if !m.named {
+		m.name, m.db, m.nameErr = m.commandName()
+		m.named = true
+	}
+	return m.name, m.db, m.nameErr
+}
+
+func (m *Message) commandName() (name, db string, err error) {
 	doc, err := m.CommandDoc()
 	if err != nil {
 		return "", "", err
