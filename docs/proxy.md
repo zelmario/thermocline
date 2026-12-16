@@ -1198,6 +1198,42 @@ A sweep over an unbounded range could drag the whole archive up to satisfy one
 statement, so there is a ceiling of 10,000 documents. Past it the proxy refuses
 and says so, rather than doing part of the job and reporting success.
 
+### Old documents updated by _id
+
+An update by `_id` of a document the fast tier does not hold is three round
+trips: the statement matches nothing, the document is copied up, and the
+statement runs again. On a collection whose `_id`s grow with time, which is
+most of them, whether a document is old enough to be in the archive is
+written in its `_id`.
+
+So the proxy learns, per collection, the `_id` below which its recent reads
+by `_id` miss the fast tier: the line that best separates the misses from the
+hits among the last 2,048, drawn again every 512 reads. An update of one
+document by an `_id` below it has that document copied up first, and the
+statement then runs once. That is what an `updateMany` already does for the
+documents it names, and for the same reason: the copy-up comes before the
+write, so nothing is applied twice.
+
+It does not change what an update does. The copy-up is the one the miss would
+have made. A guess that turns out wrong, a document the fast tier did hold,
+costs a fast tier lookup and a hold against eviction, and the line is placed
+where at most one in four below it is such a guess. Numbers, ObjectIds and
+dates are placed on it; an `_id` that does not grow with time, such as a UUID or
+a name, draws no line and nothing changes.
+
+Measured on the Docker box with plgm, 20 million orders, 95% of operations in
+the last 30 days and the fast tier holding those, two minutes at 7,200
+operations a second, five runs without the line and seven with it: updates
+that missed first went from 3,400 to 4,200 to 370 to 480, with about 3,300
+copied up ahead and 120 to 140 of those for nothing, and the updates' p99 from
+84 to 93ms to 73 to 84ms. `copied_up_ahead_total` and
+`copy_up_ahead_wasted_total` count them.
+
+Reads below the line were asked of the archive early too, and that was taken
+out: an old order's read went from 13.0 to 12.0ms on average, because checking
+the oplog for a delete is the longest part either way, and it cost 4.5% of the
+proxy's CPU on every operation.
+
 ### Writes that ask for no acknowledgement
 
 A write sent with `{w:0}` carries the wire protocol's moreToCome flag: the

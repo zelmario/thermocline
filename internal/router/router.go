@@ -158,6 +158,9 @@ type Router struct {
 	// pointSpecScores holds, per namespace, how its recent point reads went.
 	// See specScore.
 	pointSpecScores sync.Map
+	// pointLines holds, per namespace, the _id below which its point reads
+	// miss. See pointline.go.
+	pointLines sync.Map
 	// mergeSpecScores is the same for sorted reads that end up merged. See
 	// mergeScore.
 	mergeSpecScores sync.Map
@@ -301,8 +304,13 @@ type Stats struct {
 	Commands    atomic.Int64
 	ReadMisses  atomic.Int64
 	WriteMisses atomic.Int64
-	CopiedUp    atomic.Int64
-	Incomplete  atomic.Int64
+	// CopiedUpAhead counts updates by _id whose document was copied up before
+	// they were sent, and CopyUpAheadWasted those of them the fast tier
+	// already held or nobody held. See copyupahead.go.
+	CopiedUpAhead     atomic.Int64
+	CopyUpAheadWasted atomic.Int64
+	CopiedUp          atomic.Int64
+	Incomplete        atomic.Int64
 	// NewestFirst counts reads for the newest N that the fast tier proved it
 	// could answer from its own reply. Each one is an archive round trip that
 	// did not happen. See newestfirst.go.
@@ -1152,6 +1160,9 @@ type conn struct {
 	// the archive for, set only around that call, so answerFromArchive can ask
 	// the oplog instead of waiting. See pointfresh.go.
 	archivePoint *bson.RawValue
+	// copiedAhead says this command's update had its document copied up
+	// before it was sent. See copyupahead.go.
+	copiedAhead bool
 	// archivedPoint is the document a parallel point read took from the
 	// archive and the feeder position its oplog check started at, for the
 	// copy-up that follows to use instead of reading it again. See
@@ -1810,6 +1821,13 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 		if out, done := c.guardMultiWrite(ctx, msg, db, name); done {
 			return c.answer(msg, out)
 		}
+	}
+
+	// A single update by _id whose _id says the document is archived has it
+	// copied up first, so the statement runs once. See copyupahead.go.
+	c.copiedAhead = false
+	if nameErr == nil && name == "update" {
+		c.copyUpAhead(ctx, msg, db)
 	}
 
 	// A sorted findAndModify picks one of several matches, and the fast tier

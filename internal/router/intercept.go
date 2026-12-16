@@ -127,6 +127,11 @@ func (c *conn) interceptFind(ctx context.Context, msg *wire.Message, db string, 
 	}
 	if len(batch) > 0 {
 		c.r.notePointRead(ns, false)
+		// Only a filter of the _id alone says where the document is: with
+		// more in it, an empty answer can be a document that does not match.
+		if filterIsOnlyID(fdoc) {
+			c.r.noteIDOutcome(ns, id, false)
+		}
 		if c.spec != nil {
 			c.r.Stats.PointSpecWasted.Add(1)
 			c.spec = nil
@@ -252,6 +257,9 @@ func (c *conn) interceptFind(ctx context.Context, msg *wire.Message, db string, 
 	// answerFromArchive with every other archive read.
 	c.r.Metrics.RecordStage(stagePointFast, time.Since(c.cmdStarted))
 	c.r.notePointRead(ns, true)
+	if filterIsOnlyID(fdoc) {
+		c.r.noteIDOutcome(ns, id, true)
+	}
 	// The quick check a point read gets asks the oplog only about deletes.
 	// That holds when the filter is the _id alone: an empty answer means the
 	// fast tier does not hold the document, and only a delete can then make
@@ -359,6 +367,9 @@ func (c *conn) interceptWrite(ctx context.Context, msg *wire.Message, db string,
 		return reply, nil
 	}
 	if matched(rdoc) != 0 {
+		if cmdField == "update" {
+			c.noteWriteHit(msg, ns)
+		}
 		return reply, nil
 	}
 	// One statement at a time. A bulk write that matched nothing could involve
@@ -414,6 +425,9 @@ func (c *conn) interceptWrite(ctx context.Context, msg *wire.Message, db string,
 	if !copied {
 		// Not in the archive either, so matching nothing was the truth.
 		return reply, nil
+	}
+	if cmdField == "update" && hasID {
+		c.r.noteIDOutcome(ns, id, true)
 	}
 	c.cls = ClassMiss
 	defer func() { c.r.Metrics.RecordStage(stageWriteMissTotal, time.Since(tm)) }()

@@ -442,6 +442,9 @@ feeder:
     - "shop.tsdel"
     - "shop.tsupd"
     - "shop.tsins"
+    # testline.sh: old _ids in the archive, recent ones on the fast tier, for
+    # the line under which reads and updates by _id are sent ahead.
+    - "shop.tline"
     # testquery.sh
     - "shop.tqcoll"
     # testquery.sh: applyOps, which writes straight into a collection and so is

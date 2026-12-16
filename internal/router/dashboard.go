@@ -192,6 +192,8 @@ func (r *Router) SnapshotAll() Snapshot {
 			"point_reads_speculated":      r.Stats.PointReadsSpeculated.Load(),
 			"point_spec_used":             r.Stats.PointSpecUsed.Load(),
 			"point_spec_wasted":           r.Stats.PointSpecWasted.Load(),
+			"copied_up_ahead":             r.Stats.CopiedUpAhead.Load(),
+			"copy_up_ahead_wasted":        r.Stats.CopyUpAheadWasted.Load(),
 			"merges_speculated":           r.Stats.MergesSpeculated.Load(),
 			"merges_spec_used":            r.Stats.MergesSpecUsed.Load(),
 			"oplog_checks_in_memory":      r.Stats.OplogChecksInMemory.Load(),

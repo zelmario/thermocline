@@ -85,13 +85,19 @@ type archivedRead struct {
 // before. A tombstone written straight to the archive comes only from a $out,
 // whose rename on the fast tier is a command the same check sees.
 func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, seen *archivedRead) (bool, error) {
+	found, _, err := r.copyUpReport(ctx, ns, id, seen)
+	return found, err
+}
+
+// copyUpReport is copyUpFrom, and says too whether the document had to come
+// up: promoted false with found true is a document the fast tier already held.
+func (r *Router) copyUpReport(ctx context.Context, ns string, id bson.RawValue, seen *archivedRead) (found, promoted bool, err error) {
 	if !r.cfg.Manages(ns) {
-		return false, nil
+		return false, false, nil
 	}
 	t0 := time.Now()
 	defer func() { r.Metrics.RecordStage(stageCopyUpTotal, time.Since(t0)) }()
 	var doc bson.Raw
-	found := false
 	if seen != nil && bytes.Equal(seen.doc.Lookup("_id").Value, id.Value) && seen.doc.Lookup("_id").Type == id.Type {
 		if until := checkpoint.UnpackTS(r.seenOpTime.Load()); !until.IsZero() &&
 			r.noDeletePendingIn(ctx, ns, id, seen.from, until) {
@@ -105,19 +111,17 @@ func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, se
 		// second time after choosing it, a whole publication cycle each.
 		if !r.noDeletePending(ctx, ns, id) {
 			if err := r.copyUpIsFresh(ctx, ns, 0); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		ta := time.Now()
 		r.Metrics.RecordStage(stageCopyUpCheck, ta.Sub(t0))
-		var err error
 		doc, found, err = r.readArchived(ctx, ns, id, "")
 		r.Metrics.RecordStage(stageCopyUpArchive, time.Since(ta))
 		if err != nil || !found {
-			return false, err
+			return false, false, err
 		}
 	}
-	var err error
 
 	// Residency is recorded before the write, not after, the same way the
 	// evictor announces a removal before making it.
@@ -138,13 +142,13 @@ func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, se
 	if have, left, herr := r.holdWhatIsThere(ctx, ns, r.hot.Database(db).Collection(coll), []bson.RawValue{id}); herr == nil {
 		asked = true
 		if have[0] {
-			return true, nil
+			return true, false, nil
 		}
 		// An eviction took it while this waited, so the copy read above may be
 		// older than the one the evictor confirmed. See holdWhatIsThere.
 		if len(left) > 0 {
 			if doc, found, err = r.readArchived(ctx, ns, id, ""); err != nil || !found {
-				return false, err
+				return false, false, err
 			}
 		}
 	}
@@ -203,7 +207,7 @@ func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, se
 	}
 	r.Metrics.RecordStage(stageCopyUpInsert, time.Since(ti))
 	if err != nil {
-		return false, fmt.Errorf("copy up into %s: %w", ns, err)
+		return false, false, fmt.Errorf("copy up into %s: %w", ns, err)
 	}
 	// The first document of a namespace to arrive here is the cheapest moment
 	// to build that namespace's indexes: the collection is empty or nearly so.
@@ -232,7 +236,7 @@ func (r *Router) copyUpFrom(ctx context.Context, ns string, id bson.RawValue, se
 	// which is how a real eviction came to be tombstoned as an application
 	// delete. See meta.AnnounceEviction.
 	r.Stats.CopiedUp.Add(1)
-	return true, nil
+	return true, inserted, nil
 }
 
 // copyUpAsync copies a document up behind the reply that already went out.

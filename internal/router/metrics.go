@@ -179,7 +179,7 @@ var stageNames = [...]string{"merge_total", "merge_archive", "fam_match", "fam_h
 	"point_total", "point_fast", "point_prep", "point_archive", "point_check",
 	"point_spec_start", "point_spec_read",
 	"copyup_total", "copyup_check", "copyup_archive", "copyup_ask", "copyup_residency", "copyup_insert",
-	"write_miss_total", "write_miss_retry", "residency_flush"}
+	"write_miss_total", "write_miss_retry", "residency_flush", "copyup_ahead"}
 
 // RecordStage adds one timing of stage i, an index into stageNames. A Router
 // built directly, as tests do, has no Metrics, and copyUpFrom times its stages
@@ -239,6 +239,9 @@ const (
 	// One batch of residency holds written to the archive. Its count against
 	// copyup_residency's is the mean batch size. See residencyBatcher.
 	stageResidencyFlush
+	// A copy-up made before an update by _id was sent, because the _id was
+	// below its namespace's line. See copyupahead.go.
+	stageCopyUpAhead
 )
 
 func (m *Metrics) RecordWait(d time.Duration) {
