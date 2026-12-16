@@ -64,21 +64,21 @@ func Read(r io.Reader) (*Message, error) {
 
 // ReadStarted is Read calling started, when it is not nil, once the header has
 // arrived and before the body is read: the moment a sender has begun a message,
-// which is when a deadline for finishing it can start.
-func ReadStarted(r io.Reader, started func()) (*Message, error) {
+// which is when a deadline for finishing it can start. It is given the length
+// the header states, which nothing has checked yet.
+func ReadStarted(r io.Reader, started func(length int32)) (*Message, error) {
 	var head [HeaderLen]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return nil, err
 	}
-	if started != nil {
-		started()
-	}
-
 	h := Header{
 		Length:     int32(binary.LittleEndian.Uint32(head[0:4])),
 		RequestID:  int32(binary.LittleEndian.Uint32(head[4:8])),
 		ResponseTo: int32(binary.LittleEndian.Uint32(head[8:12])),
 		OpCode:     int32(binary.LittleEndian.Uint32(head[12:16])),
+	}
+	if started != nil {
+		started(h.Length)
 	}
 	if h.Length < HeaderLen || h.Length > maxMessageLen {
 		return nil, fmt.Errorf("wire: implausible message length %d", h.Length)

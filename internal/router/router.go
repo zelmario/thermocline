@@ -1290,6 +1290,8 @@ type conn struct {
 	// has already been warned about, so a reporting client sending the same one
 	// on every query gets one line rather than thousands.
 	warnedReadPref map[string]bool
+	// deadlineSet says startMessageDeadline set one for the message being read.
+	deadlineSet bool
 }
 
 func (c *conn) pump(ctx context.Context) error {
@@ -2979,17 +2981,30 @@ func remoteAddr(c net.Conn) string {
 
 // startMessageDeadline gives the client router.message_timeout to finish the
 // message whose header has just arrived. See config.RouterConfig.MessageTimeout.
-func (c *conn) startMessageDeadline() {
-	if d := c.r.cfg.MessageTimeout.D(); d > 0 {
-		_ = c.client.SetReadDeadline(time.Now().Add(d))
+//
+// Not when the whole message is already in the read buffer, which is how most
+// commands arrive: reading the rest of it cannot wait on the client, and
+// setting and clearing a deadline on every command was 1% of the router's CPU
+// on plgm's mix in a profile of 2026-12-16.
+func (c *conn) startMessageDeadline(length int32) {
+	c.deadlineSet = false
+	d := c.r.cfg.MessageTimeout.D()
+	if d <= 0 {
+		return
 	}
+	if c.clientIn != nil && int64(c.clientIn.Buffered()) >= int64(length)-wire.HeaderLen {
+		return
+	}
+	_ = c.client.SetReadDeadline(time.Now().Add(d))
+	c.deadlineSet = true
 }
 
 // endMessageDeadline takes the deadline off once the message is whole, so a
 // connection quiet between messages is never closed for it.
 func (c *conn) endMessageDeadline() {
-	if c.r.cfg.MessageTimeout > 0 {
+	if c.deadlineSet {
 		_ = c.client.SetReadDeadline(time.Time{})
+		c.deadlineSet = false
 	}
 }
 
