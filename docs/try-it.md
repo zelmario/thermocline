@@ -66,10 +66,10 @@ Apple Silicon Mac:
 docker run --rm mongo:8.0 uname -m        # x86_64 -> amd64, aarch64 -> arm64
 ARCH=amd64
 mkdir tctry && cd tctry
-curl -LO https://github.com/zelmario/thermocline/releases/download/v0.2.0/cline-0.2.0-linux-$ARCH.tar.gz
-curl -LO https://github.com/zelmario/thermocline/releases/download/v0.2.0/SHA256SUMS
+curl -LO https://github.com/zelmario/thermocline/releases/download/v0.3.0/cline-0.3.0-linux-$ARCH.tar.gz
+curl -LO https://github.com/zelmario/thermocline/releases/download/v0.3.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # shasum -a 256 -c on a Mac
-tar xzf cline-0.2.0-linux-$ARCH.tar.gz
+tar xzf cline-0.3.0-linux-$ARCH.tar.gz
 ```
 
 `cline` runs inside a third container on the same network, so it reaches both
@@ -78,13 +78,13 @@ sets by the names they were initiated with. That container also has `mongosh`:
 ```
 docker run -d --name tctry-cline --network tctry -v "$PWD":/work -w /work \
   --entrypoint sleep mongo:8.0 infinity
-docker exec tctry-cline ./cline-0.2.0-linux-$ARCH/cline version
+docker exec tctry-cline ./cline-0.3.0-linux-$ARCH/cline version
 ```
 
 Output:
 
 ```
-cline 0.2.0
+cline 0.3.0
 ```
 
 ## 4. Let `cline adopt` write the configuration.
@@ -94,7 +94,7 @@ It reads the old cluster, writes to neither tier, and explains each decision.
 be kept whole on the fast tier:
 
 ```
-docker exec tctry-cline ./cline-0.2.0-linux-$ARCH/cline adopt \
+docker exec tctry-cline ./cline-0.3.0-linux-$ARCH/cline adopt \
   --hot  "mongodb://tctry-fast:27017/?replicaSet=rs-fast" \
   --cold "mongodb://tctry-old:27017/?replicaSet=rs-old" \
   --keep 90d --min-tier 0
@@ -122,7 +122,7 @@ collection, with the evidence for the decision written beside it.
 ## 5. Start it.
 
 ```
-docker exec -d tctry-cline sh -c "./cline-0.2.0-linux-$ARCH/cline run --config cline.yaml > run.log 2>&1"
+docker exec -d tctry-cline sh -c "./cline-0.3.0-linux-$ARCH/cline run --config cline.yaml > run.log 2>&1"
 sleep 10
 docker exec tctry-cline grep -E "caught up|router listening|paused" run.log
 ```
