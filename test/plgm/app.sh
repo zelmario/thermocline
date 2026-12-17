@@ -241,7 +241,13 @@ router:
     enabled: $LIVEB
     max_staleness: ${STALE:-0s}
     stream_from: secondary
+$([ -n "${TPR:-}" ] && echo "    tiered_point_reads: $TPR")
 EOF
+
+# OLDCFG=1 runs a release older than these keys, which refuses a config naming
+# one it does not know: 0.2.0 had none of the three, and copy_up_reads goes too
+# so it runs on its own default, as it shipped.
+[ "${OLDCFG:-0}" = 1 ] && sed -i '/^ *\(archive_read_concurrency\|privileges_ttl\|archive_reads_from\|copy_up_reads\):/d' "$CFG"
 
 start() {
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
