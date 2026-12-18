@@ -236,6 +236,13 @@ func TestEqualityAsMongoJudgesIt(t *testing.T) {
 	if _, hit := c.Get(q1); hit {
 		t.Fatal("served an answer that matched through an array")
 	}
+	// The shape is refused, not the one fill: a later fill holding only plain
+	// values is not answered either, since the array is still in the
+	// collection for mongod to match through.
+	c.install(q1, []bson.Raw{raw(t, bson.D{{Key: "_id", Value: "y"}, {Key: "n", Value: int32(1)}})}, true, 0)
+	if _, hit := c.Get(q1); hit {
+		t.Fatal("a shape a fill matched through an array was cached by the next fill")
+	}
 }
 
 func TestBatchOfReadsAReply(t *testing.T) {

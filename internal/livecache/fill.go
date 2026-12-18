@@ -557,9 +557,10 @@ func (c *Cache) plain(ctx context.Context, hot *mongo.Client, ns string) (bool, 
 // installAt installs a fill read at f.p0 and applies to it, alone, every change
 // kept for it later than f.p0.
 func (c *Cache) installAt(f *inflight, docs []bson.Raw, complete bool, n int64, until time.Time) {
+	b := c.build(f.q, docs, complete, n)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.installLocked(f.q, docs, complete, n)
+	e := c.link(f.q, b)
 	if e == nil {
 		return
 	}

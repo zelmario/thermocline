@@ -315,7 +315,7 @@ for w in $WORKERS; do
     extra="; router $(python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1])).get("counters", {})
-print(" ".join(f"{k}={c.get(k)}" for k in ("commands", "from_archive", "copied_up", "refused", "live_cache_hits")))' "$OUT/$L.snapshot.json" 2>&1)"
+print(" ".join(f"{k}={c.get(k)}" for k in ("commands", "from_archive", "copied_up", "refused", "live_hits", "live_misses", "live_fills", "live_fills_fast_only")))' "$OUT/$L.snapshot.json" 2>&1)"
     for d in feeder router evictor; do
       pgrep -f "^$X $d --config $CFG" >/dev/null || { t "$L: the $d stopped during the run"; exit 4; }
     done

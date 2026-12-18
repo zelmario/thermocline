@@ -1127,6 +1127,66 @@ func (c *Cache) install(q Query, docs []bson.Raw, complete bool, n int64) {
 // was not installed. It does not evict, so a caller can bring the entry up to
 // date before anything is chosen to go.
 func (c *Cache) installLocked(q Query, docs []bson.Raw, complete bool, n int64) *entry {
+	return c.link(q, c.build(q, docs, complete, n))
+}
+
+// built is an entry made from a fill's documents and not yet in the cache.
+// refuse says a document refused the entry's shape, which link applies.
+type built struct {
+	e      *entry
+	refuse bool
+}
+
+// build makes the entry a fill's documents describe, and touches nothing the
+// cache shares, so it runs without mu.
+//
+// It used to run under mu, inside installLocked. A grouped entry remembers
+// every document its $match takes, and a report over the last two days of a
+// store's orders is thousands of them, each decoded for the fields it groups
+// and sums. Measured on the box with the shop mix: mu held 120 to 130 ms per
+// such fill, and every acknowledged write waits for mu to note itself before
+// its reply goes out (see NoteWrites). Insert p99 went from 22 to 55 ms, and
+// on staging from 78 to 262 ms, the moment those reports became cacheable.
+func (c *Cache) build(q Query, docs []bson.Raw, complete bool, n int64) built {
+	sh := newShape(q)
+	e := &entry{key: q.entryKey(), shape: sh, complete: complete, n: n, group: q.groupKey(), bounds: q.Ranges, in: inSet(q.In)}
+	if sh.kind == KindGroup {
+		e.grp = newGroupState(sh.group)
+	} else if sh.kind == KindCount && c.isTiered(q.NS) {
+		e.grp = newGroupState(memberSpec)
+	}
+	for _, d := range docs {
+		if e.grp != nil {
+			id, ok := docKey(d)
+			if !ok {
+				return built{}
+			}
+			if !plainOK(q, d) || !e.grp.add(id, d) {
+				return built{refuse: true}
+			}
+			continue
+		}
+		d = trimDoc(sh, d)
+		id, ok := docKey(d)
+		if !ok {
+			return built{}
+		}
+		if !fitsSort(sh, e, d) || !plainOK(q, d) {
+			return built{refuse: true}
+		}
+		e.docs = append(e.docs, doc{id: id, raw: d})
+		e.bytes += len(d)
+	}
+	if e.grp != nil {
+		e.bytes += e.grp.bytes()
+	}
+	e.bytes += len(e.key) + 64
+	return built{e: e}
+}
+
+// link puts a built entry in place, with mu held, and returns it, or nil when
+// it was not installed.
+func (c *Cache) link(q Query, b built) *entry {
 	key := q.entryKey()
 	delete(c.filling, key)
 	delete(c.failedAt, key)
@@ -1137,42 +1197,18 @@ func (c *Cache) installLocked(q Query, docs []bson.Raw, complete bool, n int64) 
 	if old, ok := c.entries[key]; ok {
 		c.drop(old)
 	}
-	e := &entry{key: key, shape: sh, complete: complete, n: n, group: q.groupKey(), bounds: q.Ranges, in: inSet(q.In)}
+	if b.refuse {
+		c.refuse(sh)
+		return nil
+	}
+	e := b.e
+	if e == nil {
+		return nil
+	}
+	e.shape = sh
 	if c.isTiered(q.NS) {
 		e.expires = c.now().Add(tieredTTL)
 	}
-	if sh.kind == KindGroup {
-		e.grp = newGroupState(sh.group)
-	} else if sh.kind == KindCount && c.isTiered(q.NS) {
-		e.grp = newGroupState(memberSpec)
-	}
-	for _, d := range docs {
-		if e.grp != nil {
-			id, ok := docKey(d)
-			if !ok || !c.plainMatch(sh, q, d) {
-				return nil
-			}
-			if !e.grp.add(id, d) {
-				c.refuse(sh)
-				return nil
-			}
-			continue
-		}
-		d = trimDoc(sh, d)
-		id, ok := docKey(d)
-		if !ok {
-			return nil
-		}
-		if !c.fits(sh, e, d) || !c.plainMatch(sh, q, d) {
-			return nil
-		}
-		e.docs = append(e.docs, doc{id: id, raw: d})
-		e.bytes += len(d)
-	}
-	if e.grp != nil {
-		e.bytes += e.grp.bytes()
-	}
-	e.bytes += len(key) + 64
 	c.entries[key] = e
 	if e.grp != nil {
 		for id := range e.grp.byDoc {
@@ -1206,7 +1242,14 @@ func (c *Cache) shapeFor(q Query) *shape {
 	if s, ok := m[id]; ok {
 		return s
 	}
-	s := &shape{id: id, kind: q.Kind, ns: q.NS, sort: q.Sort, proj: q.Proj, group: q.Group}
+	s := newShape(q)
+	m[id] = s
+	return s
+}
+
+// newShape is the shape q is read under, not yet known to the cache.
+func newShape(q Query) *shape {
+	s := &shape{id: q.shapeID(), kind: q.Kind, ns: q.NS, sort: q.Sort, proj: q.Proj, group: q.Group}
 	if s.kind == KindCountAgg {
 		s.kind = KindCount
 	}
@@ -1217,7 +1260,6 @@ func (c *Cache) shapeFor(q Query) *shape {
 		s.rng = append(s.rng, RangePred{Field: r.Field, Op: r.Op})
 	}
 	s.in = len(q.In) > 0
-	m[id] = s
 	return s
 }
 
@@ -1227,50 +1269,53 @@ func (c *Cache) shapeFor(q Query) *shape {
 // under it goes: an order across types, or for a missing field, is one this
 // does not reproduce.
 func (c *Cache) fits(sh *shape, e *entry, d bson.Raw) bool {
+	if !fitsSort(sh, e, d) {
+		c.refuse(sh)
+		return false
+	}
+	return true
+}
+
+// fitsSort is fits without the refusal, for an entry not yet in the cache.
+func fitsSort(sh *shape, e *entry, d bson.Raw) bool {
 	for _, s := range sh.sort {
 		v, err := d.LookupErr(s.Field)
 		if err != nil || bracket(v) == "" {
-			c.refuse(sh)
 			return false
 		}
 		if len(e.docs) > 0 && bracket(e.docs[0].raw.Lookup(s.Field)) != bracket(v) {
-			c.refuse(sh)
 			return false
 		}
 	}
 	return true
 }
 
-// plainMatch checks that a document mongod returned for a filter holds the
+// plainOK checks that a document mongod returned for a filter holds the
 // filtered value itself. One that matched through an array element, which is
-// how {tag: "a"} matches {tag: ["a", "b"]}, refuses the shape.
-func (c *Cache) plainMatch(sh *shape, q Query, d bson.Raw) bool {
+// how {tag: "a"} matches {tag: ["a", "b"]}, refuses the shape: build reports
+// it and link refuses.
+func plainOK(q Query, d bson.Raw) bool {
 	for _, p := range q.Eq {
 		v, err := d.LookupErr(p.Field)
 		if err != nil {
-			c.refuse(sh)
 			return false
 		}
 		if k, ok := valueKey(v); !ok || k != p.key {
-			c.refuse(sh)
 			return false
 		}
 	}
 	for _, r := range q.Ranges {
 		v, err := d.LookupErr(r.Field)
 		if err != nil {
-			c.refuse(sh)
 			return false
 		}
 		if _, ok := valueKey(v); !ok || !r.inRange(v) {
-			c.refuse(sh)
 			return false
 		}
 	}
 	if len(q.In) > 0 {
 		k, ok := valueKey(d.Lookup("_id"))
 		if !ok || !inSet(q.In)[k] {
-			c.refuse(sh)
 			return false
 		}
 	}
