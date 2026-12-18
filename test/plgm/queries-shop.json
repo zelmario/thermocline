@@ -1,0 +1,213 @@
+[
+  {
+    "name": "checkout",
+    "collection": "orders",
+    "operation": "insert",
+    "filter": {}
+  },
+  {
+    "name": "order page",
+    "collection": "orders",
+    "operation": "find",
+    "filter": {
+      "_id": "<long>"
+    },
+    "limit": 1,
+    "weight": 75
+  },
+  {
+    "name": "my orders",
+    "collection": "orders",
+    "operation": "find",
+    "filter": {
+      "customer_id": "<int>"
+    },
+    "sort": {
+      "created_at": -1
+    },
+    "limit": 10,
+    "weight": 15
+  },
+  {
+    "name": "backoffice: newest pending orders",
+    "collection": "orders",
+    "operation": "find",
+    "filter": {
+      "status": "pending"
+    },
+    "sort": {
+      "created_at": -1
+    },
+    "limit": 50,
+    "weight": 10
+  },
+  {
+    "name": "order status change",
+    "collection": "orders",
+    "operation": "updateOne",
+    "filter": {
+      "_id": "<long>"
+    },
+    "update": {
+      "$set": {
+        "status": "<generated>"
+      }
+    }
+  },
+  {
+    "name": "my account: number of orders",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 25,
+    "pipeline": [
+      {
+        "$match": {
+          "customer_id": "<int>"
+        }
+      },
+      {
+        "$group": {
+          "_id": null,
+          "n": {
+            "$sum": 1
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "dashboard: sales by hour today",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 15,
+    "pipeline": [
+      {
+        "$match": {
+          "created_at": {
+            "$gte": "<now/d>"
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": {
+            "$hour": "$created_at"
+          },
+          "orders": {
+            "$sum": 1
+          },
+          "revenue": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "dashboard: orders by status today",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 15,
+    "pipeline": [
+      {
+        "$match": {
+          "created_at": {
+            "$gte": "<now/d>"
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": "$status",
+          "n": {
+            "$sum": 1
+          },
+          "revenue": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "backoffice: revenue and orders today",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 15,
+    "pipeline": [
+      {
+        "$match": {
+          "created_at": {
+            "$gte": "<now/d>"
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": null,
+          "orders": {
+            "$sum": 1
+          },
+          "revenue": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "backoffice: revenue by day, last 3 days",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 15,
+    "pipeline": [
+      {
+        "$match": {
+          "created_at": {
+            "$gte": "<now-2d/d>"
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": {
+            "$dayOfMonth": "$created_at"
+          },
+          "orders": {
+            "$sum": 1
+          },
+          "revenue": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "backoffice: pending today, count and amount",
+    "collection": "orders",
+    "operation": "aggregate",
+    "weight": 15,
+    "pipeline": [
+      {
+        "$match": {
+          "status": "pending",
+          "created_at": {
+            "$gte": "<now/d>"
+          }
+        }
+      },
+      {
+        "$group": {
+          "_id": null,
+          "n": {
+            "$sum": 1
+          },
+          "amount": {
+            "$sum": "$total"
+          }
+        }
+      }
+    ]
+  }
+]

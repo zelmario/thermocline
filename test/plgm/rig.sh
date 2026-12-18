@@ -151,8 +151,8 @@ connection_params:
   read_preference: primary
   max_pool_size: 512
 default_workload: false
-collections_path: "$PWD/orders.json"
-queries_path: "$PWD/queries.json"
+collections_path: "$PWD/${COLLS:-orders.json}"
+queries_path: "$PWD/${QUERIES:-queries.json}"
 insights_enabled: false
 drop_collections: $([ "$seed" -gt 0 ] && echo true || echo false)
 skip_seed: $([ "$seed" -gt 0 ] && echo false || echo true)
@@ -164,9 +164,10 @@ duration: "${2}s"
 access_pattern:
   kind: $DIST
 $([ "$DIST" = recent ] && printf '  recent_window: %s\n  recent_traffic_percent: %s\n  recent_kind: %s\n' "$RECENT_WINDOW" "$RECENT" "$RECENT_KIND")
-find_percent: 85
-update_percent: 10
-insert_percent: 5
+find_percent: ${FIND_PCT:-85}
+update_percent: ${UPDATE_PCT:-10}
+insert_percent: ${INSERT_PCT:-5}
+aggregate_percent: ${AGG_PCT:-0}
 delete_percent: 0
 bulk_insert_percent: 0
 EOF
@@ -192,6 +193,9 @@ docker exec "$NODE" bash -c "sed -e 's/bigshop.orders/$DB.orders/' -e 's/_thermo
   -e 's/id: \"bench\"/id: \"plgmbench\"/' -e 's/max_staleness: .*/max_staleness: ${STALE:-0s}/' \
   -e 's/older_than: .*/older_than: $AGE/' -e 's/back: .*/back: $AGE/' \
   -e '/live_cache:/{n;s/enabled: .*/enabled: ${LIVE:-true}/}' /root/dkb/mode-cache.yaml > $CFG"
+# OLDCFG=1 runs a release older than router.copy_up_reads, which refuses a
+# config naming a key it does not know: 0.2.0, on its own default.
+[ "${OLDCFG:-0}" = 1 ] && docker exec "$NODE" sed -i '/^ *copy_up_reads:/d' "$CFG"
 # COLD_POOL caps the router's connections to each archive member, through the
 # URI's maxPoolSize, so archive reads beyond it wait in the router instead of
 # queueing on the archive's disk beside the feeder's. The feeder keeps its own.
@@ -284,7 +288,7 @@ if [ "$ARM" = tc ]; then
   t "tc: adopted, fast tier $([ "${KEEPHOT:-0}" = 1 ] && echo "kept, $HOTN orders" || echo empty), AGE $AGE"
 fi
 for w in $WORKERS; do
-  L="$ARM${KEEPHOT:+-hot}-$DIST$([ "$DIST" = recent ] && echo "$RECENT${RECENT_KIND#uniform}")-w$w"
+  L="$ARM${TAG:+-$TAG}${KEEPHOT:+-hot}-$DIST$([ "$DIST" = recent ] && echo "$RECENT${RECENT_KIND#uniform}")-w$w"
   if [ "$ARM" = tc ]; then plgmcfg "$w" "$SECS" "$URI" 0; else coldcfg "$w" "$SECS" "$URI" 0; fi > "$OUT/$L.yaml"
   r0=$(ioreads node1); h0=$(ioreads node3); c0=$(cpuns node1); hc0=$(cpuns node3); n0=$(cpuns node0)
   "$PLGM" "$OUT/$L.yaml" > "$OUT/$L.out" 2>&1
@@ -292,7 +296,7 @@ for w in $WORKERS; do
   r1=$(ioreads node1); h1=$(ioreads node3); c1=$(cpuns node1); hc1=$(cpuns node3); n1=$(cpuns node0)
   sed 's/\x1b\[[0-9;]*m//g' "$OUT/$L.out" > "$OUT/$L.txt"
   rate=$(grep -m1 'Avg Rate:' "$OUT/$L.txt" | awk '{print $3}')
-  lat=$(grep -E '^  (SELECT|INSERT|UPDATE) ' "$OUT/$L.txt" | awk '{printf "%s avg %s p99 %s; ", $1, $2, $10}')
+  lat=$(grep -E '^  (SELECT|INSERT|UPDATE|AGG) ' "$OUT/$L.txt" | awk '{printf "%s avg %s p99 %s; ", $1, $2, $10}')
   acc=$(grep -E 'Find match rate|Existing-record' "$OUT/$L.txt" | sed 's/^ *//' | tr '\n' ' ')
   age=$(grep -E 'Older than (30|365) days' "$OUT/$L.txt" | awk '{printf "%s>%sd ", $5, $3}')
   t "$L rc=$rc: $rate ops/s; $lat archive primary $(( (r1 - r0) / SECS )) reads/s, $(( (c1 - c0) / SECS / 10000 ))% CPU; fast primary $(( (h1 - h0) / SECS )) reads/s, $(( (hc1 - hc0) / SECS / 10000 ))% CPU; node0 $(( (n1 - n0) / SECS / 10000 ))% CPU; $acc; key age $age"

@@ -11,6 +11,8 @@
 #   WEBUI=1 MODE=alone test/plgm/stage.sh run   the ladder as a sweep in that Web UI
 #   test/plgm/stage.sh cap on|off               the archive as an outgrown cluster, or not
 #   CAP_CACHE=1 CAP_IOPS=1000 ... cap on        a tighter one (defaults 2.5 GB, 3,000 IOPS)
+#   CAP_CACHE=1 CAP_MEM=2500M ... cap on        the November blog's archive: 1 GB cache in 2.5 GB
+#   QUERIES=queries-store.json ... run          only point reads by _id, the store of the blog and plgm#5
 #   ARCHIVE_READS=16 ... run                    router.archive_read_concurrency: 16
 #
 # A run records vmstat and iostat every 5s on every node, and pidstat for cline
@@ -31,11 +33,12 @@ APP=$(ip app)
 [ -n "$APP" ] && [ "$APP" != null ] || { echo "no app node in the terraform state" >&2; exit 2; }
 DBS=$(echo "$IPS" | jq -r 'keys[] | select(test("^(hot|cold)[0-9]$"))')
 ENV="RECORDS=${RECORDS:-40000000} SECS=${SECS:-180} DIST=${DIST:-latest} AGE=${AGE:-30d} LIVE=${LIVE:-true}"
-ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP} ${ARCHIVE_READS:+ARCHIVE_READS=$ARCHIVE_READS} ${PRIV_TTL:+PRIV_TTL=$PRIV_TTL} ${FEEDER_PPROF:+FEEDER_PPROF=$FEEDER_PPROF} ${FEEDER_V:+FEEDER_V=$FEEDER_V} ${ARCHIVE_FROM:+ARCHIVE_FROM=$ARCHIVE_FROM} ${CLINE:+CLINE=$CLINE} ${OLDCFG:+OLDCFG=$OLDCFG} ${TPR:+TPR=$TPR}"
+ENV="$ENV ${WORKERS:+WORKERS='$WORKERS'} ${KEEPHOT:+KEEPHOT=$KEEPHOT} ${TAG:+TAG=$TAG} ${STALE:+STALE=$STALE} ${COPYUP:+COPYUP=$COPYUP} ${ARCHIVE_READS:+ARCHIVE_READS=$ARCHIVE_READS} ${PRIV_TTL:+PRIV_TTL=$PRIV_TTL} ${FEEDER_PPROF:+FEEDER_PPROF=$FEEDER_PPROF} ${FEEDER_V:+FEEDER_V=$FEEDER_V} ${ARCHIVE_FROM:+ARCHIVE_FROM=$ARCHIVE_FROM} ${CLINE:+CLINE=$CLINE} ${OLDCFG:+OLDCFG=$OLDCFG} ${TPR:+TPR=$TPR} ${QUERIES:+QUERIES=$QUERIES}"
 ENV="$ENV ${WEBUI:+WEBUI=$WEBUI} ${PAUSE:+PAUSE=$PAUSE} ${LABEL:+LABEL='$LABEL'}"
+ENV="$ENV ${COLLS:+COLLS=$COLLS} ${FIND_PCT:+FIND_PCT=$FIND_PCT} ${UPDATE_PCT:+UPDATE_PCT=$UPDATE_PCT} ${INSERT_PCT:+INSERT_PCT=$INSERT_PCT} ${AGG_PCT:+AGG_PCT=$AGG_PCT}"
 
 ship() {
-  tar -cz -C test/plgm app.sh orders.json queries.json | $SSH root@"$APP" "mkdir -p /root/plgm-rig /root/plgm-out && tar -xz -C /root/plgm-rig"
+  tar -cz -C test/plgm app.sh orders.json queries.json queries-store.json orders-shop.json queries-shop.json | $SSH root@"$APP" "mkdir -p /root/plgm-rig /root/plgm-out && tar -xz -C /root/plgm-rig"
 }
 
 # detach LABEL MODE: app.sh started on the app node outside this ssh session,
@@ -88,7 +91,8 @@ setup)
     $SSH root@"$(ip "$n")" "command -v iostat >/dev/null || timeout 300 apt-get install -y -q sysstat >/dev/null; command -v iostat pidstat | wc -l" |
       grep -q 2 || { echo "setup: no sysstat on $n" >&2; exit 2; }
   done
-  ssh "$BOX" 'cat ~/plgm/plgm' | $SSH root@"$APP" "cat > /root/plgm && chmod +x /root/plgm && /root/plgm --version 2>&1 | head -1" || exit 2
+  # PLGM_BOX: which plgm binary on the box, ~/plgm-shop/plgm for the shop mix (find sort, <now/d>).
+  ssh "$BOX" "cat ${PLGM_BOX:-~/plgm/plgm}" | $SSH root@"$APP" "cat > /root/plgm && chmod +x /root/plgm && /root/plgm --version 2>&1 | head -1" || exit 2
   ship && echo "setup: done on $APP"
   ;;
 load)
@@ -137,14 +141,18 @@ cap)
         grep -q cacheSizeGB /etc/mongod.conf || sed -i 's/^    engineConfig:/    engineConfig:\n      $conf/' /etc/mongod.conf
         dev=\$(findmnt -no SOURCE --target \$(awk '/dbPath:/{print \$2}' /etc/mongod.conf))
         mkdir -p /etc/systemd/system/mongod.service.d
-        printf '[Service]\nMemoryMax=4G\nIOReadIOPSMax=%s ${CAP_IOPS:-3000}\nIOWriteIOPSMax=%s ${CAP_IOPS:-3000}\n' \$dev \$dev > /etc/systemd/system/mongod.service.d/cap.conf
+        printf '[Service]\nMemoryMax=${CAP_MEM:-4G}\nIOReadIOPSMax=%s ${CAP_IOPS:-3000}\nIOWriteIOPSMax=%s ${CAP_IOPS:-3000}\n' \$dev \$dev > /etc/systemd/system/mongod.service.d/cap.conf
       else
         rm -f /etc/systemd/system/mongod.service.d/cap.conf
       fi
       systemctl daemon-reload
       echo $n: \$(grep -c cacheSizeGB /etc/mongod.conf) cache cap, \$(ls /etc/systemd/system/mongod.service.d/cap.conf 2>/dev/null | wc -l) systemd cap" || exit 2
   done
-  echo "cap: takes effect at the next restart (every run's coldstart)"
+  # The cache size takes effect at the next restart, but daemon-reload applies
+  # MemoryMax to the running mongod at once: on 2026-12-17 CAP_MEM=2500M
+  # OOM-killed all three archive members, still on the default cache. Restart
+  # them after a cap that lowers memory below what they use.
+  echo "cap: cache size at the next restart (every run's coldstart); memory and IOPS limits now"
   ;;
 fetch)
   D=${2:?fetch needs a directory}

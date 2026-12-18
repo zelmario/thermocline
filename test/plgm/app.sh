@@ -55,8 +55,8 @@ $([ -n "$rs" ] && echo "  replicaset_name: \"$rs\"")
   read_preference: primary
   max_pool_size: 1024
 default_workload: false
-collections_path: "$PWD/orders.json"
-queries_path: "$PWD/queries.json"
+collections_path: "$PWD/${COLLS:-orders.json}"
+queries_path: "$PWD/${QUERIES:-queries.json}"
 insights_enabled: false
 drop_collections: $([ "$seed" -gt 0 ] && echo true || echo false)
 skip_seed: $([ "$seed" -gt 0 ] && echo false || echo true)
@@ -67,9 +67,10 @@ concurrency: $1
 duration: "${2}s"
 access_pattern:
   kind: $DIST
-find_percent: 85
-update_percent: 10
-insert_percent: 5
+find_percent: ${FIND_PCT:-85}
+update_percent: ${UPDATE_PCT:-10}
+insert_percent: ${INSERT_PCT:-5}
+aggregate_percent: ${AGG_PCT:-0}
 delete_percent: 0
 bulk_insert_percent: 0
 EOF
@@ -305,7 +306,7 @@ for w in $WORKERS; do
   rc=$?
   sed 's/\x1b\[[0-9;]*m//g' "$OUT/$L.out" > "$OUT/$L.txt"
   rate=$(grep -m1 'Avg Rate:' "$OUT/$L.txt" | awk '{print $3}')
-  lat=$(grep -E '^  (SELECT|INSERT|UPDATE) ' "$OUT/$L.txt" | awk '{printf "%s avg %s p99 %s; ", $1, $2, $10}')
+  lat=$(grep -E '^  (SELECT|INSERT|UPDATE|AGG) ' "$OUT/$L.txt" | awk '{printf "%s avg %s p99 %s; ", $1, $2, $10}')
   acc=$(grep -E 'Find match rate|Existing-record' "$OUT/$L.txt" | sed 's/^ *//' | tr '\n' ' ')
   errs=$(grep -ciE 'error|fail' "$OUT/$L.txt")
   extra=""
