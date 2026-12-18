@@ -29,6 +29,18 @@ declares a claim. `cline rollback` says so rather than refusing, because it
 runs during an incident. `cline pairing --accept` records the archive it points
 at now, for the time that change is meant.
 
+Neither database can be reached through the proxy. A command whose database is
+the bookkeeping, or that reaches it through `$out`, `$merge`, a `bulkWrite`'s
+`nsInfo` or a rename, is refused with `Unauthorized`, whatever the caller's
+roles. A user with `readWriteAnyDatabase` could otherwise insert a session
+record that made the feeder drop that session's inserts as Thermocline's own,
+or delete rows of the unique key registry. To inspect the bookkeeping, connect
+to a tier directly.
+
+With `feeder.namespaces` empty, every namespace is tiered except MongoDB's own
+databases (`admin`, `local`, `config`) and the bookkeeping, in the proxy as in
+the feeder.
+
 `_tcBodyDropped` marks the second of those, and is described below.
 
 The unique key registry is the one piece that lives on the *fast* tier instead,

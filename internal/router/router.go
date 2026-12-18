@@ -1621,6 +1621,12 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 		}
 	}
 
+	// The bookkeeping database is the router's own, whatever the caller's
+	// roles. See touchesBookkeeping.
+	if nameErr == nil && touchesBookkeeping(msg, name, db) {
+		return c.refuseBookkeeping(msg, name, db)
+	}
+
 	// A cached answer is the whole answer, so it is served before any guard
 	// runs: deciding completeness for it would be deciding about a read that is
 	// not happening. Authorization has already run above, and the key carries

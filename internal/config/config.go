@@ -376,6 +376,15 @@ func (r RouterConfig) AgeField(ns string) (string, bool) {
 // a hundred string comparisons on every call, from twenty nine call sites,
 // several of them per write. The test configuration here has 110 entries.
 func (r RouterConfig) Manages(ns string) bool {
+	// MongoDB's own databases and this project's bookkeeping are never tiered,
+	// whatever the list says. The feeder skips them (feeder.skipNamespace), and
+	// with feeder.namespaces empty this said yes to them anyway: a point read on
+	// admin or the bookkeeping that the fast tier did not answer was sent on to
+	// the archive with the router's own credentials, so a user allowed to read
+	// the fast tier's admin database read the archive's.
+	if db, _, _ := strings.Cut(ns, "."); db == "admin" || db == "local" || db == "config" || db == meta.DB {
+		return false
+	}
 	if len(r.Managed) == 0 {
 		return true
 	}

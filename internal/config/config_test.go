@@ -827,3 +827,20 @@ func TestDefaultCopyUpReadsIsRepeated(t *testing.T) {
 		t.Fatalf("the default router config is refused: %v", err)
 	}
 }
+
+// With feeder.namespaces empty every namespace is tiered except MongoDB's own
+// databases and the bookkeeping, which the feeder never mirrors. Saying yes to
+// those sent a point read the fast tier missed on to the archive, with the
+// router's credentials.
+func TestManagesNeverSystemDatabases(t *testing.T) {
+	for _, r := range []RouterConfig{{}, {Managed: []string{"shop.orders"}}} {
+		for _, ns := range []string{"admin.system.users", "local.oplog.rs", "config.system.sessions", meta.DB + ".sessions", meta.DB + ".keys"} {
+			if r.Manages(ns) {
+				t.Errorf("Manages(%q) with Managed %v = true", ns, r.Managed)
+			}
+		}
+	}
+	if !(RouterConfig{}).Manages("shop.orders") || !(RouterConfig{}).Manages("adminx.orders") {
+		t.Error("an application namespace is no longer tiered with an empty list")
+	}
+}
