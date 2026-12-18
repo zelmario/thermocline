@@ -68,7 +68,10 @@ const (
 type accSpec struct {
 	Name  string
 	count bool
-	path  string
+	// asDouble is a count written {$sum: 1.0}, which mongod sums as a double
+	// and answers as one.
+	asDouble bool
+	path     string
 }
 
 // MaxGroupDocs bounds the documents a grouped entry remembers. A $match that
@@ -242,8 +245,29 @@ func (g *GroupSpec) parseGroup(v bson.RawValue) bool {
 	if !ok {
 		return false
 	}
-	e, err := d.Elements()
-	if err != nil || len(e) < 1 || e[0].Key() != "_id" {
+	all, err := d.Elements()
+	if err != nil {
+		return false
+	}
+	// _id may be anywhere in the specification: mongod reads it by name and
+	// answers with it first whatever its place. A client that builds the
+	// stage from a map, as a Go program decoding JSON does, puts it anywhere,
+	// and every such report used to go to mongod. The accumulators keep their
+	// order, which is the order mongod answers them in.
+	var e []bson.RawElement
+	found := false
+	for _, x := range all {
+		if x.Key() == "_id" {
+			if found {
+				return false
+			}
+			e = append([]bson.RawElement{x}, e...)
+			found = true
+			continue
+		}
+		e = append(e, x)
+	}
+	if !found {
 		return false
 	}
 	id := e[0].Value()
@@ -301,11 +325,18 @@ func (g *GroupSpec) parseGroup(v bson.RawValue) bool {
 			continue
 		}
 		// {$sum: 1} counts, as an int: mongod adds the constant once per
-		// document. Any other constant is refused rather than multiplied.
-		if sum.Type != bson.TypeInt32 || sum.Int32() != 1 {
+		// document. {$sum: 1.0} counts too, and mongod's sum of doubles is a
+		// double, exact for any count an entry can hold. A JSON decoder in a
+		// typed language writes 1 that way. Any other constant is refused
+		// rather than multiplied.
+		switch {
+		case sum.Type == bson.TypeInt32 && sum.Int32() == 1:
+			g.Accs = append(g.Accs, accSpec{Name: name, count: true})
+		case sum.Type == bson.TypeDouble && sum.Double() == 1:
+			g.Accs = append(g.Accs, accSpec{Name: name, count: true, asDouble: true})
+		default:
 			return false
 		}
-		g.Accs = append(g.Accs, accSpec{Name: name, count: true})
 	}
 	return true
 }
@@ -333,6 +364,9 @@ func (g *GroupSpec) canonical() string {
 		writePart(&b, a.Name)
 		if a.count {
 			b.WriteString("#")
+			if a.asDouble {
+				b.WriteString("d")
+			}
 		} else {
 			b.WriteString("p")
 			writePart(&b, a.path)
@@ -475,7 +509,11 @@ func (g *GroupSpec) contribs(d bson.Raw) ([]contrib, bool) {
 		c := contrib{key: key, id: id, vals: make([]bson.RawValue, len(g.Accs))}
 		for i, a := range g.Accs {
 			if a.count {
-				c.vals[i] = bson.RawValue{Type: bson.TypeInt32, Value: bsoncore.AppendInt32(nil, 1)}
+				if a.asDouble {
+					c.vals[i] = bson.RawValue{Type: bson.TypeDouble, Value: bsoncore.AppendDouble(nil, 1)}
+				} else {
+					c.vals[i] = bson.RawValue{Type: bson.TypeInt32, Value: bsoncore.AppendInt32(nil, 1)}
+				}
 				continue
 			}
 			v := g.resolve(d, el, a.path)

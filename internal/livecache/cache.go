@@ -837,6 +837,12 @@ func (c *Cache) GetAt(q Query) (bson.Raw, Position, bool) {
 	if ok && !e.expires.IsZero() && now.After(e.expires) {
 		c.drop(e)
 		ok = false
+		// An entry that lived to its expiry was asked for, so the doorkeeper's
+		// question, whether anybody comes back for it, is answered: the fill
+		// this miss asks for goes ahead. Made to wait for a second miss, every
+		// tiered report and listing went to mongod for two misses and a fill
+		// every tieredTTL, the dashboards a store refreshes most among them.
+		c.missedOnce[key] = now
 	}
 	if ok && q.Kind == KindFind && q.short(e) {
 		ok = false

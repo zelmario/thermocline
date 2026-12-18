@@ -434,8 +434,12 @@ type Stats struct {
 	// IDChecksSkipped counts inserted _ids not asked of the archive because
 	// they lie above the namespace's _id ceiling. See watermark.IDCeiling.
 	IDChecksSkipped atomic.Int64
-	ClientsOpen     atomic.Int64
-	ClientsTotal    atomic.Int64
+	// LiveFillsFastOnly counts live cache fills of a grouping or count on a
+	// tiered namespace whose filter lies inside the fast tier's claim, so the
+	// archive was not read for them. See liveArchive.
+	LiveFillsFastOnly atomic.Int64
+	ClientsOpen       atomic.Int64
+	ClientsTotal      atomic.Int64
 }
 
 // New builds a Router. It does not listen or connect.

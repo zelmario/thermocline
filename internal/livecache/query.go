@@ -460,8 +460,9 @@ func ParseCountAgg(ns string, cmd bson.Raw) (Query, bool) {
 	// The int32 1 alone, which is what every driver's countDocuments sends.
 	// mongod's total takes the type of what is summed: {$sum: 1.0} answers a
 	// double and {$sum: NumberLong(1)} a long, and the reply built here is an
-	// int32, so those were answered with the wrong type. ParseGroupAgg asks
-	// the same.
+	// int32, so those were answered with the wrong type. ParseGroupAgg takes
+	// the {$sum: 1.0} form, and a specification with _id elsewhere than first,
+	// and answers with the type mongod does.
 	if n, ok := one.Int32OK(); !ok || n != 1 {
 		return q, false
 	}

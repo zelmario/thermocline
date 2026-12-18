@@ -402,3 +402,44 @@ func TestGroupSizeCountsEachUnwoundElement(t *testing.T) {
 		t.Errorf("after the document went, %d bytes are still counted for its contributions", many.held)
 	}
 }
+
+// The specification a Go program builds from decoded JSON: _id anywhere among
+// the accumulators, and {$sum: 1.0}. mongod answers it with _id first, the
+// accumulators in their order, and the count as a double.
+func TestGroupAsAMapWritesIt(t *testing.T) {
+	day := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	match := bson.D{{Key: "$match", Value: bson.D{{Key: "at", Value: bson.D{{Key: "$gte", Value: day}}}}}}
+	q := groupQuery(t, bson.A{match, bson.D{{Key: "$group", Value: bson.D{
+		{Key: "n", Value: bson.D{{Key: "$sum", Value: 1.0}}},
+		{Key: "revenue", Value: bson.D{{Key: "$sum", Value: "$total"}}},
+		{Key: "_id", Value: nil},
+	}}}})
+	first := groupQuery(t, bson.A{match, bson.D{{Key: "$group", Value: bson.D{
+		{Key: "_id", Value: nil},
+		{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+		{Key: "revenue", Value: bson.D{{Key: "$sum", Value: "$total"}}},
+	}}}})
+	if q.shapeID() == first.shapeID() {
+		t.Fatal("a count answered as a double and one answered as an int share a shape")
+	}
+	c := New(1 << 20)
+	docs := []bson.Raw{raw(t, order("o1", day.Add(time.Hour), int32(10))), raw(t, order("o2", day.Add(2*time.Hour), int32(5)))}
+	c.install(q, docs, true, 0)
+	got, hit := c.Get(q)
+	if !hit {
+		t.Fatal("miss")
+	}
+	g := groups(t, got)
+	if want := "n=" + dblStr("2.0") + " revenue=" + intStr(15); g["null"] != want {
+		t.Fatalf("got %v, want null -> %q", g, want)
+	}
+	for _, p := range []bson.A{
+		{bson.D{{Key: "$group", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$sum", Value: 1.0}}}}}}},
+		{bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "_id", Value: nil}}}}},
+		{bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "n", Value: bson.D{{Key: "$sum", Value: 1.5}}}}}}},
+	} {
+		if _, ok := ParseGroupAgg("shop.orders", raw(t, bson.D{{Key: "aggregate", Value: "orders"}, {Key: "pipeline", Value: p}, {Key: "cursor", Value: bson.D{}}})); ok {
+			t.Errorf("accepted %v", p)
+		}
+	}
+}

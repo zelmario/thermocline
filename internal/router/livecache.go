@@ -517,6 +517,17 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 	if _, has := r.defaultCollation(ctx, ns); has || r.notSuperset(ctx, ns) != 0 {
 		return nil, false
 	}
+	// A filter whose lower bound on the age field lies inside the fast tier's
+	// claim takes nothing the archive holds that the fast tier does not, which
+	// is the rule a bounded aggregation is answered on from the fast tier alone
+	// (see aggregateScope). A store's reports of today were read from both
+	// tiers on every fill, and a tiered entry is filled again every tieredTTL:
+	// tens of thousands of documents from the archive every ten seconds, on the
+	// tier whose disk is the reason it is the archive.
+	if r.fastTierHoldsAll(ctx, ns, filter) {
+		r.Stats.LiveFillsFastOnly.Add(1)
+		return nil, true
+	}
 	// No collection on the archive is the stranded case of
 	// warnAboutUnarchivedCollections: the router reads a tiered namespace from
 	// the archive and answers from nothing, and a fill that added the fast
@@ -594,4 +605,25 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 		}
 	}
 	return archived, true
+}
+
+// fastTierHoldsAll reports whether every document filter takes on a tiered
+// namespace is one the fast tier claims to hold: the filter bounds the age
+// field from below at or after the claim's start. A filter it cannot read, or
+// a claim it cannot read, is not.
+func (r *Router) fastTierHoldsAll(ctx context.Context, ns string, filter bson.D) bool {
+	af, aok := r.ageFieldOf(ns)
+	if !aok {
+		return false
+	}
+	raw, err := bson.Marshal(filter)
+	if err != nil {
+		return false
+	}
+	bound, ok := lowerTimeBound(raw, af, aok)
+	if !ok {
+		return false
+	}
+	mark, known := r.completeness(ctx, ns)
+	return known && mark.Complete(bound)
 }

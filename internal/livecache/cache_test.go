@@ -1334,3 +1334,26 @@ func TestPassesFindNeverSkipsWhatCouldBeAnswered(t *testing.T) {
 		t.Error("passed with tiered_point_reads on")
 	}
 }
+
+// A tiered entry that lived to its expiry was asked for, so its refill goes
+// ahead on the first miss after it, without waiting for the doorkeeper's
+// second. Made to wait, every tiered report went to mongod twice per tieredTTL.
+func TestExpiredTieredEntryRefillsOnFirstMiss(t *testing.T) {
+	c := New(1 << 20)
+	c.Tiers(func(string) bool { return true }, nil, nil)
+	t0 := time.Unix(1_000_000, 0)
+	clock := t0
+	c.now = func() time.Time { return clock }
+	q := listQuery(t, "a", 1)
+	c.install(q, []bson.Raw{raw(t, product("p1", "a", 1))}, true, 0)
+	if _, hit := c.Get(q); !hit {
+		t.Fatal("not served when filled")
+	}
+	clock = t0.Add(tieredTTL + time.Millisecond)
+	if _, hit := c.Get(q); hit {
+		t.Fatal("served past tieredTTL")
+	}
+	if !c.Filling(q) {
+		t.Fatal("an expired entry waited for a second miss to be filled again")
+	}
+}

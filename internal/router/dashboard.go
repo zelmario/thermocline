@@ -232,6 +232,7 @@ func (r *Router) SnapshotAll() Snapshot {
 			"stale_refusals":              r.Stats.StaleRefusals.Load(),
 			"claim_grace_reads":           r.Stats.ClaimGraceReads.Load(),
 			"id_checks_skipped":           r.Stats.IDChecksSkipped.Load(),
+			"live_fills_fast_only":        r.Stats.LiveFillsFastOnly.Load(),
 			"clients_open":                r.Stats.ClientsOpen.Load(),
 			"clients_total":               r.Stats.ClientsTotal.Load(),
 			// The live cache's own counters, zero while it is off. They were
