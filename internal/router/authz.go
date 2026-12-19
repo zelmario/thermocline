@@ -32,24 +32,42 @@ import (
 // It returns a reply to send when the answer is no, which is the fast tier's
 // own error rather than one invented here: the client should see exactly what
 // it would have seen without a proxy in the way.
-func (c *conn) mayRead(msg *wire.Message, db, coll string) (*wire.Message, bool) {
+//
+// Only a yes is a yes, as in mayRun. A probe that could not be sent, or that
+// failed for a reason other than authorisation, was read as permission, and
+// the router then answered from the archive with its own credentials. The
+// reply was a success, so the live cache took it as proof this user may read
+// the namespace and answered them from memory for a minute. mongod would
+// have judged the client's command, and a failed probe cannot know that
+// judgement was yes. A failover refuses the probe as it would the command,
+// and the client gets the same error and retries.
+func (c *conn) mayRead(ctx context.Context, msg *wire.Message, db, coll string) (*wire.Message, bool) {
 	rdoc, got := c.probeRead(db, coll)
-	if !got {
+	if got && replyOK(rdoc) {
 		return nil, true
 	}
-	if replyOK(rdoc) {
-		return nil, true
+	if !got {
+		c.r.Stats.Refused.Add(1)
+		out, cerr := c.r.commandError(0, msg.Header.RequestID,
+			"thermocline: could not ask the fast tier whether this client may read "+db+"."+coll+
+				", so the archive was not read for it; retry it")
+		if cerr != nil {
+			return nil, true
+		}
+		return out, false
 	}
 	if !isAuthError(rdoc) {
-		// Something else went wrong with a bounded find on a collection this
-		// router is about to read anyway. That is not an authorisation answer,
-		// so it is not treated as one.
-		return nil, true
+		c.r.Stats.Refused.Add(1)
+		c.endIfFailover(ctx, rdoc)
+		code, _ := intOf(rdoc.Lookup("code"))
+		codeName, _ := rdoc.Lookup("codeName").StringValueOK()
+		c.log.Warn("refused an archive answer because the fast tier refused the read it was asked "+
+			"to judge", "ns", db+"."+coll, "code", code, "codeName", codeName)
+	} else {
+		c.r.Stats.Unauthorized.Add(1)
+		c.log.Warn("refused an archive answer to a client the fast tier would not have served",
+			"ns", db+"."+coll)
 	}
-
-	c.r.Stats.Unauthorized.Add(1)
-	c.log.Warn("refused an archive answer to a client the fast tier would not have served",
-		"ns", db+"."+coll)
 
 	out, berr := wire.NewMsg(msg.Header.RequestID, msg.Header.RequestID, rewriteReplyIDs(rdoc))
 	if berr != nil {
@@ -71,7 +89,7 @@ func (c *conn) mayRead(msg *wire.Message, db, coll string) (*wire.Message, bool)
 // explained, and queryPlanner verbosity runs nothing, so one probe answers for
 // every namespace the command names, the target included.
 //
-// Unlike mayRead, only a yes is a yes. The caller runs the command with the
+// As in mayRead, only a yes is a yes. The caller runs the command with the
 // router's own credentials and clears a target before refilling it, so an
 // explain that failed for any reason, or could not be sent, refuses the command
 // with the fast tier's own error. Under terminate_auth
