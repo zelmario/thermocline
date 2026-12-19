@@ -171,8 +171,12 @@ func (c *conn) cacheKey(name, ns string, cmd bson.Raw) string {
 // identity is who this connection is, for the purpose of never handing one
 // client another's answer.
 func (c *conn) identity() string {
+	// With the database the user is defined in: alice@admin and alice@app are
+	// two users with their own roles, and keyed by name alone one was served
+	// what the other's privileges allowed. The proxied path below already
+	// carries it, as user@db.
 	if c.grants != nil && c.grants.User != "" {
-		return "user:" + c.grants.User
+		return "user:" + c.grants.User + "@" + c.grants.DB
 	}
 	// Authentication is proxied, so the fast tier decided who this is. It
 	// decided in a conversation that came through here, and it said yes, so the
