@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/zelmario/thermocline/internal/httpguard"
 )
 
 // servePprof runs Go's profiler on addr until ctx is done. See
@@ -23,16 +26,19 @@ func servePprof(ctx context.Context, addr string, log *slog.Logger) {
 	mux.Handle("/debug/pprof/block", sampledWhileAsked("block"))
 	mux.Handle("/debug/pprof/mutex", sampledWhileAsked("mutex"))
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.Handle("/debug/pprof/profile", boundedSeconds(http.HandlerFunc(pprof.Profile)))
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.Handle("/debug/pprof/trace", boundedSeconds(http.HandlerFunc(pprof.Trace)))
+	// A hostname counts as beyond localhost too: it was read as safe because
+	// it is not an IP, so pprof.example:6060 bound to a public address passed
+	// without a word.
 	if host, _, err := net.SplitHostPort(addr); err == nil {
-		if ip := net.ParseIP(host); host == "" || (ip != nil && !ip.IsLoopback()) {
+		if !httpguard.IsLoopback(host) {
 			log.Warn("the profiler is bound beyond localhost", "addr", addr,
 				"why", "a profile exposes command shapes and internals, and collecting one costs CPU")
 		}
 	}
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: httpguard.LoopbackOnly(addr, mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
@@ -48,6 +54,24 @@ func servePprof(ctx context.Context, addr string, log *slog.Logger) {
 // process, recording a stack for every wait of a millisecond or more took
 // 7.8% of the router's CPU at 256 clients on 2026-12-08 (runtime.saveblockevent
 // in its CPU profile). So they record only while one is being collected.
+// maxProfileSeconds bounds what one request to the profiler can ask for. A
+// CPU profile or a trace runs for as long as it is asked, at a cost to every
+// command the process serves, and nothing else here ends it.
+const maxProfileSeconds = 120
+
+func boundedSeconds(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if v := req.URL.Query().Get("seconds"); v != "" {
+			if n, err := strconv.ParseFloat(v, 64); err != nil || n > maxProfileSeconds {
+				http.Error(w, "seconds must be a number no larger than "+strconv.Itoa(maxProfileSeconds),
+					http.StatusBadRequest)
+				return
+			}
+		}
+		h.ServeHTTP(w, req)
+	})
+}
+
 var sampling struct {
 	sync.Mutex
 	block, mutex int

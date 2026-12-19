@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zelmario/thermocline/internal/httpguard"
 	"github.com/zelmario/thermocline/internal/livecache"
 )
 
@@ -316,7 +317,7 @@ func (r *Router) ServeDashboard(ctx context.Context, addr string) error {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           httpguard.LoopbackOnly(addr, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	ln, err := net.Listen("tcp", addr)
