@@ -53,9 +53,9 @@ type inflight struct {
 	// alone, because the archive said its filter lies inside the fast tier's
 	// claim. See Position.FastOnly.
 	fastOnly bool
-	q    Query
-	key  string
-	p0   bson.Timestamp
+	q        Query
+	key      string
+	p0       bson.Timestamp
 	// point is the namespace and _id of a fill whose query names one _id,
 	// "" for any other. Only changes to that document can change its answer.
 	// See fillState.keep.
