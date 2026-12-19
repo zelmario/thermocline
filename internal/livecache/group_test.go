@@ -380,7 +380,7 @@ func TestGroupSizeCountsEachUnwoundElement(t *testing.T) {
 		bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$items.sku"}, {Key: "n", Value: bson.D{{Key: "$sum", Value: "$items.qty"}}}}}},
 	})
 	now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
-	one, many := newGroupState(q.Group), newGroupState(q.Group)
+	one, many := newGroupState(q.Group, 0), newGroupState(q.Group, 0)
 	one.add("o1", raw(t, order("o1", now, 1, item("s0", 1))))
 	var items []bson.D
 	for i := 0; i < 20; i++ {

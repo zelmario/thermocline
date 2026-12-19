@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 	"strings"
 	"time"
@@ -510,9 +511,9 @@ func (g *GroupSpec) contribs(d bson.Raw) ([]contrib, bool) {
 		for i, a := range g.Accs {
 			if a.count {
 				if a.asDouble {
-					c.vals[i] = bson.RawValue{Type: bson.TypeDouble, Value: bsoncore.AppendDouble(nil, 1)}
+					c.vals[i] = oneDouble
 				} else {
-					c.vals[i] = bson.RawValue{Type: bson.TypeInt32, Value: bsoncore.AppendInt32(nil, 1)}
+					c.vals[i] = oneInt32
 				}
 				continue
 			}
@@ -539,6 +540,13 @@ func (g *GroupSpec) contribs(d bson.Raw) ([]contrib, bool) {
 	}
 	return out, true
 }
+
+// oneInt32 and oneDouble are what a counting $sum adds for every document,
+// shared because nothing writes a contribution's values.
+var (
+	oneInt32  = bson.RawValue{Type: bson.TypeInt32, Value: bsoncore.AppendInt32(nil, 1)}
+	oneDouble = bson.RawValue{Type: bson.TypeDouble, Value: bsoncore.AppendDouble(nil, 1)}
+)
 
 // maxSummand bounds an integer added to a $sum. mongod's running total turns
 // into a double when it overflows a long and stays one, so the type of the
@@ -571,39 +579,39 @@ type groupAcc struct {
 
 // exactSum is a $sum kept exactly, so taking a part away leaves no rounding
 // behind, and rounded the way mongod rounds only when it is read.
+//
+// Integers add in an int64 until one would overflow it, and in a big.Int from
+// then on. Doubles add as one integer times a power of two: each summand is its
+// 53-bit mantissa at its own exponent, and the total keeps the smallest
+// exponent seen. Prices of a few digits stay within two words that way; a
+// big.Float wide enough for any float64 cost an allocation of 2,200 bits for
+// every summand.
 type exactSum struct {
-	ints     big.Int
-	dbl      *big.Float
+	small int64
+	ints  *big.Int // non-nil once small overflowed, and the whole integer part
+	mant  big.Int  // the doubles' total is mant * 2^exp
+	exp   int
+	tmp   big.Int // a summand, kept so its words are reused
+	// dbl is set once a double was added, which fixes exp.
+	dbl      bool
 	nDouble  int
 	nLong    int
 	nNumeric int
 }
 
-const sumPrec = 2200 // enough for any sum of float64s to stay exact
-
 func (s *exactSum) add(v bson.RawValue, sign int) {
 	switch v.Type {
 	case bson.TypeInt32, bson.TypeInt64:
 		n, _ := intValue(v)
-		x := big.NewInt(n)
 		if sign < 0 {
-			s.ints.Sub(&s.ints, x)
-		} else {
-			s.ints.Add(&s.ints, x)
+			n = -n
 		}
+		s.addInt(n)
 		if v.Type == bson.TypeInt64 {
 			s.nLong += sign
 		}
 	case bson.TypeDouble:
-		if s.dbl == nil {
-			s.dbl = new(big.Float).SetPrec(sumPrec)
-		}
-		x := new(big.Float).SetPrec(sumPrec).SetFloat64(v.Double())
-		if sign < 0 {
-			s.dbl.Sub(s.dbl, x)
-		} else {
-			s.dbl.Add(s.dbl, x)
-		}
+		s.addDouble(v.Double(), sign)
 		s.nDouble += sign
 	default:
 		return
@@ -611,19 +619,86 @@ func (s *exactSum) add(v bson.RawValue, sign int) {
 	s.nNumeric += sign
 }
 
+// addInt adds n, which is never math.MinInt64: summands are bounded by
+// maxSummand.
+func (s *exactSum) addInt(n int64) {
+	if s.ints == nil {
+		r := s.small + n
+		if (n > 0 && r > s.small) || (n < 0 && r < s.small) || n == 0 {
+			s.small = r
+			return
+		}
+		s.ints = new(big.Int).SetInt64(s.small)
+		s.small = 0
+	}
+	s.tmp.SetInt64(n)
+	s.ints.Add(s.ints, &s.tmp)
+}
+
+func (s *exactSum) addDouble(f float64, sign int) {
+	if f == 0 {
+		return
+	}
+	fr, e := math.Frexp(f)
+	m := int64(fr * (1 << 53))
+	e -= 53
+	tz := bits.TrailingZeros64(uint64(m))
+	m >>= tz
+	e += tz
+	if sign < 0 {
+		m = -m
+	}
+	if !s.dbl {
+		s.dbl, s.exp = true, e
+		s.mant.SetInt64(m)
+		return
+	}
+	s.tmp.SetInt64(m)
+	if e > s.exp {
+		s.tmp.Lsh(&s.tmp, uint(e-s.exp))
+	} else if e < s.exp {
+		s.mant.Lsh(&s.mant, uint(s.exp-e))
+		s.exp = e
+	}
+	s.mant.Add(&s.mant, &s.tmp)
+}
+
+// intPart is the integer summands' total.
+func (s *exactSum) intPart() *big.Int {
+	if s.ints != nil {
+		return new(big.Int).Set(s.ints)
+	}
+	return big.NewInt(s.small)
+}
+
 // value is the sum as mongod gives it: an int while every summand was an int
 // and the total fits one, a long while none was a double, and a double
 // otherwise.
 func (s *exactSum) value() bson.RawValue {
 	if s.nDouble > 0 {
-		t := new(big.Float).SetPrec(sumPrec).SetInt(&s.ints)
-		if s.dbl != nil {
-			t.Add(t, s.dbl)
+		t := s.intPart()
+		exp := 0
+		if s.dbl {
+			if s.exp < 0 {
+				t.Lsh(t, uint(-s.exp))
+				t.Add(t, &s.mant)
+				exp = s.exp
+			} else {
+				m := new(big.Int).Lsh(&s.mant, uint(s.exp))
+				t.Add(t, m)
+			}
 		}
-		f, _ := t.Float64()
+		x := new(big.Float).SetInt(t)
+		x.SetMantExp(x, exp)
+		f, _ := x.Float64()
 		return bson.RawValue{Type: bson.TypeDouble, Value: bsoncore.AppendDouble(nil, f)}
 	}
-	n := s.ints.Int64()
+	var n int64
+	if s.ints != nil {
+		n = s.ints.Int64()
+	} else {
+		n = s.small
+	}
 	if s.nLong == 0 && n >= math.MinInt32 && n <= math.MaxInt32 {
 		return bson.RawValue{Type: bson.TypeInt32, Value: bsoncore.AppendInt32(nil, int32(n))}
 	}
@@ -653,8 +728,10 @@ func contribBytes(c contrib) int {
 	return n
 }
 
-func newGroupState(spec *GroupSpec) *groupState {
-	return &groupState{spec: spec, groups: map[string]*groupAcc{}, byDoc: map[string][]contrib{}}
+// newGroupState makes an empty state sized for docs documents, which build
+// knows and the stream does not.
+func newGroupState(spec *GroupSpec, docs int) *groupState {
+	return &groupState{spec: spec, groups: map[string]*groupAcc{}, byDoc: make(map[string][]contrib, docs)}
 }
 
 // remove takes a document's part away. It reports whether there was one.

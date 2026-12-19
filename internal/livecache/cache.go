@@ -1255,9 +1255,11 @@ func (c *Cache) build(q Query, docs []bson.Raw, complete bool, n int64) built {
 	sh := newShape(q)
 	e := &entry{key: q.entryKey(), shape: sh, complete: complete, n: n, group: q.groupKey(), bounds: q.Ranges, in: inSet(q.In)}
 	if sh.kind == KindGroup {
-		e.grp = newGroupState(sh.group)
+		e.grp = newGroupState(sh.group, len(docs))
 	} else if sh.kind == KindCount && c.isTiered(q.NS) {
-		e.grp = newGroupState(memberSpec)
+		e.grp = newGroupState(memberSpec, len(docs))
+	} else {
+		e.docs = make([]doc, 0, len(docs))
 	}
 	for _, d := range docs {
 		if e.grp != nil {
