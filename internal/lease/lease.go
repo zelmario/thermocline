@@ -36,6 +36,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -105,6 +107,13 @@ type Lease struct {
 	// transactions in, recorded with the claim so a successor can end one this
 	// process left open. See RecordSession.
 	session bson.Raw
+	// scope is the namespaces this daemon works on, recorded with the claim so
+	// a daemon of the same kind with another id can see the overlap. See
+	// SetScope and Overlapping.
+	scope  []string
+	scoped bool
+	// since is when this process took the lease, in the archive's clock.
+	since time.Time
 }
 
 // New returns a lease for a daemon kind ("feeder", "evictor") and its
@@ -136,6 +145,24 @@ func New(cold *mongo.Client, kind, id string) *Lease {
 // session on the row, the successor ends it with killSessions instead.
 func (l *Lease) RecordSession(id bson.Raw) { l.session = id }
 
+// SetScope records the namespaces this daemon works on, empty meaning every
+// one. Called before Take, so the claim carries it.
+func (l *Lease) SetScope(namespaces []string) {
+	l.scope = append([]string(nil), namespaces...)
+	l.scoped = true
+}
+
+// scopeValue is what the row's scope field is set to by this process.
+func (l *Lease) scopeValue() any {
+	if !l.scoped {
+		return "$$REMOVE"
+	}
+	if len(l.scope) == 0 {
+		return bson.D{{Key: "$literal", Value: bson.D{{Key: "everything", Value: true}}}}
+	}
+	return bson.D{{Key: "$literal", Value: bson.D{{Key: "namespaces", Value: l.scope}}}}
+}
+
 // docID is the row this lease lives in.
 func (l *Lease) docID() string { return "lease:" + l.kind + ":" + l.id }
 
@@ -150,9 +177,18 @@ type record struct {
 	// Session is the holder's recorded session, absent for a holder that
 	// recorded none. See RecordSession.
 	Session bson.Raw `bson:"session,omitempty"`
+	// Scope is the holder's recorded namespaces, absent for a holder that
+	// recorded none. See SetScope.
+	Scope *scope `bson:"scope,omitempty"`
 	// Now is the archive's clock at the moment the row was read back, so
 	// staleness is worked out in the frame the row was written in.
 	Now time.Time `bson:"now"`
+}
+
+// scope is a holder's namespaces as the row stores them.
+type scope struct {
+	Everything bool     `bson:"everything"`
+	Namespaces []string `bson:"namespaces"`
 }
 
 // Take claims the lease, or reports who holds it.
@@ -187,6 +223,7 @@ func (l *Lease) take(ctx context.Context) error {
 				{Key: "since", Value: bson.D{{Key: "$cond", Value: bson.A{mine, "$$NOW", "$since"}}}},
 				{Key: "seen", Value: bson.D{{Key: "$cond", Value: bson.A{mine, "$$NOW", "$seen"}}}},
 				{Key: "session", Value: bson.D{{Key: "$cond", Value: bson.A{mine, l.sessionValue(), "$session"}}}},
+				{Key: "scope", Value: bson.D{{Key: "$cond", Value: bson.A{mine, l.scopeValue(), "$scope"}}}},
 				// Read back with the row, so whoever is judging it is not
 				// reading its own clock. See the package note.
 				{Key: "now", Value: "$$NOW"},
@@ -199,6 +236,7 @@ func (l *Lease) take(ctx context.Context) error {
 		return fmt.Errorf("take the %s lease for %q: %w", l.kind, l.id, err)
 	}
 	if rec.Owner == l.owner {
+		l.since = rec.Since
 		return nil
 	}
 	held := &ErrHeld{
@@ -291,10 +329,19 @@ func (l *Lease) steal(ctx context.Context, from string) (bool, error) {
 			{Key: "since", Value: "$$NOW"},
 			{Key: "seen", Value: "$$NOW"},
 			{Key: "session", Value: l.sessionValue()},
+			{Key: "scope", Value: l.scopeValue()},
 		}}}})
 	if err != nil {
 		return false, fmt.Errorf("take the %s lease for %q from a process that has gone: %w",
 			l.kind, l.id, err)
+	}
+	if res.MatchedCount > 0 {
+		// The archive's $$NOW was not read back, so the row is read for it:
+		// Overlapping orders holders by when they took their lease.
+		var rec record
+		if l.coll.FindOne(ctx, bson.D{{Key: "_id", Value: l.docID()}}).Decode(&rec) == nil {
+			l.since = rec.Since
+		}
 	}
 	return res.MatchedCount > 0, nil
 }
@@ -382,4 +429,94 @@ func (l *Lease) Release(ctx context.Context) error {
 		{Key: "owner", Value: l.owner},
 	})
 	return err
+}
+
+// Peer is a live daemon of the same kind, under another id, whose namespaces
+// overlap this one's.
+type Peer struct {
+	ID   string
+	Host string
+	PID  int
+	// Shared is the namespaces both work on, or nil when both work on every
+	// namespace.
+	Shared []string
+	// Older is whether the peer took its lease before this process took its
+	// own, which decides which of the two gives way.
+	Older bool
+}
+
+// Overlapping lists the live holders of the same kind, under other ids, whose
+// recorded namespaces overlap this process's.
+//
+// The lease stops two daemons with the same id. Two with different ids watching
+// the same namespaces were not detected by anything, because nothing read
+// another holder's row: two feeders each mirror every event and keep a
+// checkpoint each, which is waste rather than loss since the eviction counter
+// floors at zero, and nothing said so. A holder that recorded no scope, an
+// older release, is not compared. Live means seen within Stale, in the
+// archive's clock.
+func (l *Lease) Overlapping(ctx context.Context) ([]Peer, error) {
+	if !l.scoped {
+		return nil, nil
+	}
+	prefix := "lease:" + l.kind + ":"
+	cur, err := l.coll.Aggregate(ctx, mongo.Pipeline{
+		bson.D{{Key: "$match", Value: bson.D{
+			{Key: "_id", Value: bson.D{
+				{Key: "$regex", Value: "^" + regexp.QuoteMeta(prefix)},
+				{Key: "$ne", Value: l.docID()},
+			}},
+			{Key: "scope", Value: bson.D{{Key: "$exists", Value: true}}},
+		}}},
+		bson.D{{Key: "$match", Value: bson.D{{Key: "$expr", Value: bson.D{{Key: "$gte", Value: bson.A{
+			"$seen", bson.D{{Key: "$subtract", Value: bson.A{"$$NOW", Stale.Milliseconds()}}},
+		}}}}}}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the other %s leases: %w", l.kind, err)
+	}
+	defer cur.Close(ctx)
+	var peers []Peer
+	for cur.Next(ctx) {
+		var rec record
+		if err := cur.Decode(&rec); err != nil || rec.Scope == nil {
+			continue
+		}
+		shared, ok := overlap(l.scope, rec.Scope)
+		if !ok {
+			continue
+		}
+		peers = append(peers, Peer{
+			ID:     strings.TrimPrefix(rec.ID, prefix),
+			Host:   rec.Host,
+			PID:    rec.PID,
+			Shared: shared,
+			Older:  rec.Since.Before(l.since) || (rec.Since.Equal(l.since) && rec.ID < l.docID()),
+		})
+	}
+	return peers, cur.Err()
+}
+
+// overlap reports whether two scopes share a namespace, and which. Empty mine
+// means every namespace, the way feeder.namespaces reads.
+func overlap(mine []string, theirs *scope) ([]string, bool) {
+	switch {
+	case len(mine) == 0 && theirs.Everything:
+		return nil, true
+	case len(mine) == 0:
+		return theirs.Namespaces, len(theirs.Namespaces) > 0
+	case theirs.Everything:
+		return mine, true
+	}
+	set := make(map[string]bool, len(theirs.Namespaces))
+	for _, ns := range theirs.Namespaces {
+		set[ns] = true
+	}
+	var shared []string
+	for _, ns := range mine {
+		if set[ns] {
+			shared = append(shared, ns)
+		}
+	}
+	return shared, len(shared) > 0
 }

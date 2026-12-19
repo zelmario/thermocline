@@ -72,15 +72,21 @@ Part of [Thermocline](../README.md).
   not a replica set runs no transactions, so every write there is in that
   position. One feeder with no standby has no second writer and no window.
 
-- **Two feeders with different ids are not refused, and they double the work.**
-  The lease stops two of the same daemon with the same id; two with different
-  ids watching the same namespaces are not detected by anything, because nothing
-  reads another feeder's position. Since 2026-09-21 the harm is bounded: the
-  eviction counter floors at zero, so the state that used to destroy documents
-  later cannot be reached. What is left is doubled mirroring, doubled oplog
-  reading and two checkpoints, which is waste rather than loss. Detection would
-  mean recording the namespace set on the lease and comparing across ids, and
-  nothing does that yet.
+- **Two feeders with different ids on the same namespaces: the later one is
+  refused, and only at its start.** The lease stops two of the same daemon with
+  the same id. Since 2026-12-19 each feeder also records its namespaces on its
+  lease, and a feeder starting while a live one with another id mirrors any of
+  the same namespaces refuses to start, naming the other's id, host, pid and the
+  namespaces they share. The later of the two gives way, so two started together
+  do not both stop and leave nothing mirroring. Pinned by
+  `TestOverlappingPeers` against a real archive.
+
+  What is left: the check runs when a feeder starts, against holders that
+  recorded their namespaces, so a feeder of an older release is not compared,
+  and two evictors with different `feeder_id`s are not compared at all. The harm
+  of a pair that gets past it is bounded as before: the eviction counter floors
+  at zero, so what is left is doubled mirroring and two checkpoints, which is
+  waste rather than loss.
 
 - **A warm rule that ages by a date field needs an index on the archive, and
   the obvious one makes it worse.** The warmer reads the archive newest first,

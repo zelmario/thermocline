@@ -629,6 +629,7 @@ func (f *Feeder) Run(ctx context.Context) error {
 
 	// Before anything is mirrored, because the damage a second feeder does is
 	// done by mirroring. See internal/lease.
+	f.hold.SetScope(f.cfg.Namespaces)
 	if err := f.hold.Take(ctx); err != nil {
 		return err
 	}
@@ -639,6 +640,9 @@ func (f *Feeder) Run(ctx context.Context) error {
 			f.log.Debug("could not release the feeder lease", "err", err)
 		}
 	}()
+	if err := f.refuseOverlap(ctx); err != nil {
+		return err
+	}
 
 	if err := f.EnsureIndexes(ctx); err != nil {
 		return err
@@ -1304,6 +1308,48 @@ func namespaceFilter(namespaces []string) bson.A {
 		})
 	}
 	return out
+}
+
+// refuseOverlap stops this feeder when a running feeder with another id already
+// mirrors any of its namespaces.
+//
+// The lease refuses a second feeder with the same id. One with a different id
+// was refused by nothing: both mirrored every event of the shared namespaces
+// and kept a checkpoint each, doubling the oplog reading and the archive's
+// writes, with nothing said. The one that started later gives way, so two
+// started together do not both stop and leave nothing mirroring; the earlier one
+// logs the overlap and goes on. A lease row that could not be read is not a
+// refusal, because a start is not worth failing over a diagnostic.
+func (f *Feeder) refuseOverlap(ctx context.Context) error {
+	peers, err := f.hold.Overlapping(ctx)
+	if err != nil {
+		f.log.Warn("could not check for another feeder mirroring the same namespaces", "err", err)
+		return nil
+	}
+	for _, p := range peers {
+		what := "every namespace"
+		if p.Shared != nil {
+			what = nameSome(p.Shared, 10)
+		}
+		if p.Older {
+			return fmt.Errorf("another feeder, with id %q, is already mirroring %s: %s (pid %d). "+
+				"Two feeders with different ids on the same namespaces each mirror every event and "+
+				"keep a checkpoint each, which doubles the work and adds nothing. Give them disjoint "+
+				"feeder.namespaces, or run one", p.ID, what, p.Host, p.PID)
+		}
+		f.log.Warn("a feeder with another id is starting on namespaces this one mirrors; it will refuse to start",
+			"other_id", p.ID, "host", p.Host, "pid", p.PID, "shared", what)
+	}
+	return nil
+}
+
+// nameSome lists up to n namespaces and counts the rest. A suite's feeder
+// mirrors 250 of them, and an error naming every one is not read.
+func nameSome(ns []string, n int) string {
+	if len(ns) <= n {
+		return strings.Join(ns, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(ns[:n], ", "), len(ns)-n)
 }
 
 // mirrorsNS reports whether this feeder's stream lets ns through. An empty
