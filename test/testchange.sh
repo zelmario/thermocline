@@ -51,6 +51,8 @@ stopFeeder() {
 }
 startFeeder() {
   cline feeder --config $CFG --log-file $LOGDIR/cs_f.log & FP=$!
+  sleep 0.5
+  kill -0 $FP 2>/dev/null || { echo "  FATAL  the feeder started here exited at once"; exit 2; }
   for _ in $(seq 1 60); do
     [ "$(C 'print(!!db.getSiblingDB(process.env.TC_META).checkpoints.findOne({_id:"test"}))')" = "true" ] && return 0
     sleep 0.5
@@ -61,10 +63,15 @@ startRouter() {
   cline router --config $CFG --log-file $LOGDIR/cs_r.log & RP=$!
   for _ in $(seq 1 30); do
     mongosh --port $PORT -u dba -p secret --authenticationDatabase admin --quiet \
-      --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1 && return 0
+      --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1 && break
     sleep 1
   done
-  echo "  FATAL  the router never came up on $PORT"; exit 2
+  # Answering is not enough: a router still running from an earlier section
+  # answers too, while the one just started has exited unable to bind.
+  sleep 0.5
+  kill -0 $RP 2>/dev/null && mongosh --port $PORT -u dba -p secret --authenticationDatabase admin \
+    --quiet --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1 && return 0
+  echo "  FATAL  the router started here is not the one answering on $PORT"; exit 2
 }
 waitMirrored() {
   local n=""
@@ -1063,6 +1070,10 @@ C "db.getSiblingDB(process.env.TC_DB).$RNS.drop()" >/dev/null 2>&1
 # the batch before the events being asked about.
 H "db.getSiblingDB(process.env.TC_DB).createCollection('$RNS')" >/dev/null 2>&1
 C "db.getSiblingDB(process.env.TC_DB).$RNS.insertOne({_id:1,v:'archived'})" >/dev/null
+# The section above left its daemons running. Starting on top of them failed
+# quietly: the feeder refused to run beside its twin, the router could not
+# bind, and both start functions saw the old ones answer and returned.
+stopDaemons
 startFeeder; startRouter
 sleep 3
 RTS=$(( $(date +%s) - 1 ))
@@ -1121,6 +1132,11 @@ C "const d = db.getSiblingDB(process.env.TC_DB).$DNS;
 # check. The same trap the resumed-stream section above avoids by creating its
 # collection beforehand, which this one cannot do, because a fast tier that
 # already holds the collection has nothing to repair.
+# Stopped first, or the router that repairs is the one already running, not
+# one started inside the window: on the Docker test server with the sections
+# above left running, the feeder and the router both failed to start and
+# this section ran against the old ones.
+stopDaemons
 sleep 2
 DTS=$(date +%s)
 startFeeder; startRouter
