@@ -631,10 +631,14 @@ func mergeSorted(fast, archived []bson.Raw, plan mergePlan) (bson.A, bool) {
 			return nil, false
 		}
 	}
+	// One backing array for every document's sort values rather than one
+	// each: this runs on every merged read.
+	ns := len(plan.sort)
+	flat := make([]bson.RawValue, len(docs)*ns)
 	vals := make([][]bson.RawValue, len(docs))
-	brackets := make([]string, len(plan.sort))
+	brackets := make([]string, ns)
 	for i, d := range docs {
-		vals[i] = make([]bson.RawValue, len(plan.sort))
+		vals[i] = flat[i*ns : (i+1)*ns : (i+1)*ns]
 		for j, k := range plan.sort {
 			v, err := d.LookupErr(k.field)
 			if err != nil {

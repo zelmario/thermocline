@@ -126,6 +126,7 @@ func (c *conn) startMergeSpec(ctx context.Context, cmd bson.Raw, db, ns string, 
 		var res mergeSpecResult
 		cur, err := c.r.cold.Database(db).RunCommandCursor(actx, rewritten)
 		if err == nil {
+			res.docs = make([]bson.Raw, 0, plan.limit)
 			for len(res.docs) < plan.limit && cur.Next(actx) {
 				res.docs = append(res.docs, append(bson.Raw(nil), cur.Current...))
 			}
