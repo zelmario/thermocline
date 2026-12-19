@@ -148,19 +148,19 @@ func TestTieredAgainstBothTiers(t *testing.T) {
 		_ = cur.Close(ctx)
 		return out, cur.Err() == nil
 	})
-	c.GroupArchive(func(ctx context.Context, _ string, _ bson.Timestamp, filter, proj bson.D) ([]bson.Raw, bool) {
+	c.GroupArchive(func(ctx context.Context, _ string, _ bson.Timestamp, filter, proj bson.D) ([]bson.Raw, bool, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		cur, err := archive.Find(ctx, filter, options.Find().SetProjection(proj))
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		var out []bson.Raw
 		for cur.Next(ctx) {
 			out = append(out, append(bson.Raw(nil), cur.Current...))
 		}
 		_ = cur.Close(ctx)
-		return out, cur.Err() == nil
+		return out, false, cur.Err() == nil
 	})
 	// Groupings over both tiers, and their pipelines for asking the archive.
 	var pipes sync.Map

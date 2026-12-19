@@ -49,6 +49,10 @@ type inflight struct {
 	merged bool
 	// held: a read of one _id alone that the fast tier holds. See proveFill.
 	held bool
+	// fastOnly: a grouping on a tiered namespace filled from the fast tier
+	// alone, because the archive said its filter lies inside the fast tier's
+	// claim. See Position.FastOnly.
+	fastOnly bool
 	q    Query
 	key  string
 	p0   bson.Timestamp
@@ -320,25 +324,7 @@ func (c *Cache) read(ctx context.Context, hot *mongo.Client, f *inflight) fillRe
 		return out
 	}
 	tiered := c.isTiered(q.NS)
-	filter := bson.D{}
-	for _, p := range q.Eq {
-		filter = append(filter, bson.E{Key: p.Field, Value: p.Value})
-	}
-	for i := 0; i < len(q.Ranges); {
-		ops := bson.D{}
-		f := q.Ranges[i].Field
-		for ; i < len(q.Ranges) && q.Ranges[i].Field == f; i++ {
-			ops = append(ops, bson.E{Key: q.Ranges[i].Op, Value: q.Ranges[i].Value})
-		}
-		filter = append(filter, bson.E{Key: f, Value: ops})
-	}
-	if len(q.In) > 0 {
-		vals := make(bson.A, len(q.In))
-		for i, p := range q.In {
-			vals[i] = p.Value
-		}
-		filter = append(filter, bson.E{Key: "_id", Value: bson.D{{Key: "$in", Value: vals}}})
-	}
+	filter := q.Filter()
 	db, coll := splitNS(q.NS)
 	rctx, cancel := context.WithTimeout(ctx, fillTimeout)
 	defer cancel()
@@ -561,6 +547,9 @@ func (c *Cache) installAt(f *inflight, docs []bson.Raw, complete bool, n int64, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.link(f.q, b)
+	if e != nil {
+		e.fastOnly = f.fastOnly
+	}
 	if e == nil {
 		return
 	}
@@ -706,6 +695,30 @@ func (c *Cache) readGroup(ctx context.Context, db *mongo.Database, coll string, 
 	return out
 }
 
+// Filter is the query's filter as a document, the one its fill reads with.
+func (q Query) Filter() bson.D {
+	filter := bson.D{}
+	for _, p := range q.Eq {
+		filter = append(filter, bson.E{Key: p.Field, Value: p.Value})
+	}
+	for i := 0; i < len(q.Ranges); {
+		ops := bson.D{}
+		f := q.Ranges[i].Field
+		for ; i < len(q.Ranges) && q.Ranges[i].Field == f; i++ {
+			ops = append(ops, bson.E{Key: q.Ranges[i].Op, Value: q.Ranges[i].Value})
+		}
+		filter = append(filter, bson.E{Key: f, Value: ops})
+	}
+	if len(q.In) > 0 {
+		vals := make(bson.A, len(q.In))
+		for i, p := range q.In {
+			vals[i] = p.Value
+		}
+		filter = append(filter, bson.E{Key: "_id", Value: bson.D{{Key: "$in", Value: vals}}})
+	}
+	return filter
+}
+
 // withArchive completes a grouping on a tiered namespace with the archive's
 // documents: the fast tier's copy of a document wins, since it is the newer,
 // and every other document the $match takes is the archive's.
@@ -721,7 +734,8 @@ func (c *Cache) withArchive(ctx context.Context, out fillResult, filter, proj bs
 		out.unproven, out.ok = true, true
 		return out
 	}
-	archived, ok := c.archive(ctx, out.f.q.NS, out.f.p0, filter, proj)
+	archived, fastOnly, ok := c.archive(ctx, out.f.q.NS, out.f.p0, filter, proj)
+	out.f.fastOnly = fastOnly
 	if !ok {
 		out.unproven, out.ok = true, true
 		out.docs = nil

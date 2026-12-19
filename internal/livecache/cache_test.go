@@ -1364,3 +1364,38 @@ func TestExpiredTieredEntryRefillsOnFirstMiss(t *testing.T) {
 		t.Fatal("an expired entry waited for a second miss to be filled again")
 	}
 }
+
+// An entry filled from the fast tier alone says so on every answer, so the
+// router can ask the claim again, and Forget makes the next ask a miss. A
+// claim that moves back changes no document, so nothing in the stream would
+// ever drop it: testfuzz's false claim was answered 30 for nine seconds after
+// the true claim, and its 50, were back.
+func TestFastOnlyEntrySaysSoAndCanBeForgotten(t *testing.T) {
+	c := New(1 << 20)
+	q, ok := ParseCount("shop.products", raw(t, bson.D{
+		{Key: "count", Value: "products"},
+		{Key: "query", Value: bson.D{{Key: "category", Value: "a"}}},
+	}))
+	if !ok {
+		t.Fatal("a count was not understood")
+	}
+	f := &inflight{q: q, key: q.entryKey(), p0: bson.Timestamp{T: 10}, fastOnly: true}
+	c.installAt(f, nil, true, 5, time.Time{})
+	_, pos, hit := c.GetAt(q)
+	if !hit || !pos.FastOnly {
+		t.Fatalf("hit %v, FastOnly %v: a fast tier fill must say so", hit, pos.FastOnly)
+	}
+	if got := q.Filter(); len(got) != 1 || got[0].Key != "category" {
+		t.Fatalf("Filter() = %v, want the count's own filter", got)
+	}
+	c.Forget(q)
+	if _, _, hit := c.GetAt(q); hit {
+		t.Fatal("a forgotten entry still answered")
+	}
+
+	g := &inflight{q: q, key: q.entryKey(), p0: bson.Timestamp{T: 10}}
+	c.installAt(g, nil, true, 5, time.Time{})
+	if _, pos, hit := c.GetAt(q); !hit || pos.FastOnly {
+		t.Fatalf("hit %v, FastOnly %v: a fill that read both tiers is not fast only", hit, pos.FastOnly)
+	}
+}

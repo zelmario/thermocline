@@ -269,7 +269,7 @@ func TestStableAPIClient(t *testing.T) {
 func TestTieredCountKeepsItsMembers(t *testing.T) {
 	c := New(1 << 20)
 	c.Tiers(func(string) bool { return true }, nil, nil)
-	c.GroupArchive(func(context.Context, string, bson.Timestamp, bson.D, bson.D) ([]bson.Raw, bool) { return nil, false })
+	c.GroupArchive(func(context.Context, string, bson.Timestamp, bson.D, bson.D) ([]bson.Raw, bool, bool) { return nil, false, false })
 	q, ok := ParseCount("shop.products", raw(t, bson.D{{Key: "count", Value: "products"}, {Key: "query", Value: bson.D{{Key: "category", Value: "a"}}}}))
 	if !ok {
 		t.Fatal("count not understood")

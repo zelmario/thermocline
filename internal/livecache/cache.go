@@ -168,7 +168,11 @@ func (c *Cache) Tiers(tiered func(ns string) bool, prove ProveFunc, merge MergeF
 // false means it cannot be told now: the archive's answer could hold a copy
 // the fast tier has since changed or deleted. at is the position the fast
 // tier's half was read at, as for MergeFunc.
-type ArchiveFunc func(ctx context.Context, ns string, at bson.Timestamp, filter, proj bson.D) (docs []bson.Raw, ok bool)
+//
+// fastOnly says the archive was not read because the filter lies inside the
+// fast tier's claim, so the entry is right only while the claim still covers
+// it. See Position.FastOnly.
+type ArchiveFunc func(ctx context.Context, ns string, at bson.Timestamp, filter, proj bson.D) (docs []bson.Raw, fastOnly, ok bool)
 
 // GroupArchive lets groupings on tiered namespaces be filled. Called before
 // Run. See readGroup.
@@ -357,6 +361,8 @@ type entry struct {
 	from bson.Timestamp
 	// merged: the fill took the archive's head as well. See Position.
 	merged bool
+	// fastOnly: filled from the fast tier alone. See Position.FastOnly.
+	fastOnly bool
 }
 
 // tieredTTL is how long an entry on a tiered namespace is kept before it is
@@ -776,6 +782,17 @@ func (c *Cache) entryFresh(e *entry, q Query, now time.Time) bool {
 	return true
 }
 
+// Forget drops q's entry, if there is one, so the next ask is a miss and a
+// fresh fill.
+func (c *Cache) Forget(q Query) {
+	key := q.entryKey()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok {
+		c.drop(e)
+	}
+}
+
 // Get answers q from memory, or reports a miss and asks for a fill.
 func (c *Cache) Get(q Query) (bson.Raw, bool) {
 	reply, _, ok := c.GetAt(q)
@@ -793,6 +810,13 @@ type Position struct {
 	// fill merged the archive's head in.
 	From   bson.Timestamp
 	Merged bool
+	// FastOnly: the entry is a grouping on a tiered namespace filled from the
+	// fast tier alone, on the fast tier's claim to hold everything its filter
+	// takes. The answer is right only while the claim still says so, and a
+	// claim can move back without a single document changing, which the
+	// stream never shows: the caller asks the claim again before using it,
+	// and Forgets the entry when it no longer covers the filter.
+	FastOnly bool
 }
 
 // GetAt is Get, with the position the answer stands for, read under the same
@@ -872,7 +896,7 @@ func (c *Cache) GetAt(q Query) (bson.Raw, Position, bool) {
 	}
 	c.lru.MoveToFront(e.el)
 	u.hits++
-	pos := Position{Applied: c.applied, Closed: c.closed, From: e.from, Merged: e.merged}
+	pos := Position{Applied: c.applied, Closed: c.closed, From: e.from, Merged: e.merged, FastOnly: e.fastOnly}
 	var reply bson.Raw
 	if q.Kind == KindFind {
 		start, end := q.window(len(e.docs))

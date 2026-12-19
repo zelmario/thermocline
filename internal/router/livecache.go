@@ -161,6 +161,10 @@ func (c *conn) liveLookup(ctx context.Context, msg *wire.Message, name, db strin
 			need = c.r.liveVerify.need(ns)
 		}
 		if reply, pos, hit := c.liveVerifyGet(q); hit {
+			if !c.liveClaimCovers(ctx, q, pos) {
+				c.liveVerifySkip(ns, "a fast tier entry its claim no longer covers")
+				return nil, false
+			}
 			c.liveCheck = &liveCheck{ns: ns, shape: q.Shape(), q: q.Detached(), cmd: append(bson.Raw(nil), cmd...),
 				cached: append(bson.Raw(nil), reply...), at: time.Now(), pos: pos, need: need, allowed: allowed}
 		}
@@ -169,12 +173,29 @@ func (c *conn) liveLookup(ctx context.Context, msg *wire.Message, name, db strin
 	if !allowed {
 		return nil, false
 	}
-	reply, hit := c.r.live.Get(q)
-	if !hit {
+	reply, pos, hit := c.r.live.GetAt(q)
+	if !hit || !c.liveClaimCovers(ctx, q, pos) {
 		return nil, false
 	}
 	c.cls = ClassCached
 	return wire.NewMsgRaw(0, msg.Header.RequestID, reply), true
+}
+
+// liveClaimCovers says whether an answer from the live cache may be used as
+// far as the fast tier's claim goes. An entry filled from the fast tier alone
+// (see liveArchive) holds what the fast tier held when the claim covered its
+// filter. A claim that moves back afterwards, an operator's correction of one
+// that said too much, or one recorded with --force, changes no document, so
+// the stream never says the entry is short: it was served until tieredTTL.
+// Found by verify mode on testfuzz's false claim, where the cache answered 30
+// for nine seconds after the true claim was back and the router answered 50.
+// The claim is the router's cached one, so asking costs no round trip.
+func (c *conn) liveClaimCovers(ctx context.Context, q livecache.Query, pos livecache.Position) bool {
+	if !pos.FastOnly || c.r.fastTierHoldsAll(ctx, q.NS, q.Filter()) {
+		return true
+	}
+	c.r.live.Forget(q)
+	return false
 }
 
 // liveNoteWrites remembers what a write can have changed, for when its reply
@@ -513,9 +534,9 @@ func liveWindowEnd(seen uint64, at bson.Timestamp) bson.Timestamp {
 // archive holds everything mirrored up to it, and a document it returns that
 // the fast tier's oplog shows changed since then refuses the fill, since the
 // archive's copy may be one the fast tier has deleted.
-func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, filter, proj bson.D) ([]bson.Raw, bool) {
+func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, filter, proj bson.D) ([]bson.Raw, bool, bool) {
 	if _, has := r.defaultCollation(ctx, ns); has || r.notSuperset(ctx, ns) != 0 {
-		return nil, false
+		return nil, false, false
 	}
 	// A filter whose lower bound on the age field lies inside the fast tier's
 	// claim takes nothing the archive holds that the fast tier does not, which
@@ -526,7 +547,7 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 	// tier whose disk is the reason it is the archive.
 	if r.fastTierHoldsAll(ctx, ns, filter) {
 		r.Stats.LiveFillsFastOnly.Add(1)
-		return nil, true
+		return nil, true, true
 	}
 	// No collection on the archive is the stranded case of
 	// warnAboutUnarchivedCollections: the router reads a tiered namespace from
@@ -538,24 +559,24 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 		db, coll := splitNS(ns)
 		names, err := r.cold.Database(db).ListCollectionNames(ctx, bson.D{{Key: "name", Value: coll}})
 		if err != nil || len(names) == 0 {
-			return nil, false
+			return nil, false, false
 		}
 	}
 	got := r.recentPosition(ctx)
 	if !got.known || got.ts.IsZero() {
-		return nil, false
+		return nil, false, false
 	}
 	until := liveWindowEnd(r.seenOpTime.Load(), at)
 	if until.IsZero() {
-		return nil, false
+		return nil, false, false
 	}
 	behind := checkpoint.PackTS(until) > checkpoint.PackTS(got.ts)
 	if behind && !r.windowCheckable(ctx, got.ts, until) {
-		return nil, false
+		return nil, false, false
 	}
 	raw, err := bson.Marshal(filter)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	db, coll := splitNS(ns)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -567,7 +588,7 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 	cur, err := r.cold.Database(db).Collection(coll).Find(cctx, liveOnly(bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: raw}),
 		options.Find().SetProjection(proj).SetBatchSize(10000).SetLimit(livecache.MaxGroupDocs+1))
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	var archived []bson.Raw
 	for cur.Next(cctx) {
@@ -583,28 +604,28 @@ func (r *Router) liveArchive(ctx context.Context, ns string, at bson.Timestamp, 
 			// in seconds. None of them is installed, so the window check
 			// below is not needed.
 			_ = cur.Close(cctx)
-			return archived, true
+			return archived, false, true
 		}
 	}
 	cerr := cur.Err()
 	_ = cur.Close(cctx)
 	if cerr != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if behind && len(archived) > 0 {
 		ids := make(bson.A, 0, len(archived))
 		for _, d := range archived {
 			id, err := d.LookupErr("_id")
 			if err != nil {
-				return nil, false
+				return nil, false, false
 			}
 			ids = append(ids, id)
 		}
 		if touched, err := r.oplogTouchedWith(ctx, tc, ns, got.ts, until, ids, false); err != nil || touched {
-			return nil, false
+			return nil, false, false
 		}
 	}
-	return archived, true
+	return archived, false, true
 }
 
 // fastTierHoldsAll reports whether every document filter takes on a tiered
