@@ -2821,6 +2821,7 @@ func (r *Router) dialPrimary(ctx context.Context) (net.Conn, string, error) {
 			if terr != nil {
 				return nil, "", terr
 			}
+			secured = bufferedUpstream(secured)
 			if attempt > 0 {
 				r.log.Info("fast tier reachable again", "addr", addr, "waited", time.Since(deadline.Add(-primaryWait)).Round(time.Second))
 			}

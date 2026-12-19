@@ -84,6 +84,7 @@ func (p *upstreamPool) get(ctx context.Context) (*pooled, error) {
 	if conn, err = p.r.upstreamTLS(conn, p.addr); err != nil {
 		return nil, err
 	}
+	conn = bufferedUpstream(conn)
 	// The handshake belongs to the connection, not to the client, and it happens
 	// exactly once here.
 	//
