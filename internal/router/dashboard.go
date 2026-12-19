@@ -233,6 +233,8 @@ func (r *Router) SnapshotAll() Snapshot {
 			"stale_reads":                 r.Stats.StaleReads.Load(),
 			"stale_refusals":              r.Stats.StaleRefusals.Load(),
 			"claim_grace_reads":           r.Stats.ClaimGraceReads.Load(),
+			"claim_reads":                 r.Stats.ClaimReads.Load(),
+			"claim_reads_shared":          r.Stats.ClaimReadsShared.Load(),
 			"id_checks_skipped":           r.Stats.IDChecksSkipped.Load(),
 			"live_fills_fast_only":        r.Stats.LiveFillsFastOnly.Load(),
 			"clients_open":                r.Stats.ClientsOpen.Load(),

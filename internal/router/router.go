@@ -54,7 +54,9 @@ type Router struct {
 	hot          *mongo.Client
 	cold         *mongo.Client
 	marks        *watermark.Store
-	log          *slog.Logger
+	// claimLoadForTest replaces marks.Load in readClaim's tests.
+	claimLoadForTest func(context.Context, string) (watermark.Mark, error)
+	log              *slog.Logger
 
 	// olderArchive holds the two releases when the archive is behind the fast
 	// tier, which only a deployment running with allow_version_skew reaches. It
@@ -439,6 +441,11 @@ type Stats struct {
 	// above zero means the archive was unreachable and this router answered
 	// anyway. See completeness.
 	ClaimGraceReads atomic.Int64
+	// ClaimReads counts reads of a completeness claim from the archive, and
+	// ClaimReadsShared the readers that waited on one already in flight or
+	// found one renewing it. See completenessClaim.
+	ClaimReads       atomic.Int64
+	ClaimReadsShared atomic.Int64
 	// IDChecksSkipped counts inserted _ids not asked of the archive because
 	// they lie above the namespace's _id ceiling. See watermark.IDCeiling.
 	IDChecksSkipped atomic.Int64

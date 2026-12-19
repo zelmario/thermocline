@@ -123,6 +123,8 @@ func (r *Router) writeMetrics(ctx context.Context, b *strings.Builder) {
 	// on 2026-10-30: 9,314 in five minutes, visible only inside refused_total.
 	counter("stale_refusals_total", "Reads and writes refused because mirroring had not caught up within router.archive_wait, under router.freshness: strict. Each one is an error an application saw.", snap.Counters["stale_refusals"])
 	counter("claim_grace_reads_total", "Reads answered from a completeness claim the router could not re-read, allowed by router.claim_grace. Any value above zero means the archive was unreachable and this router answered anyway.", snap.Counters["claim_grace_reads"])
+	counter("claim_reads_total", "Reads of a completeness claim from the archive.", snap.Counters["claim_reads"])
+	counter("claim_reads_shared_total", "Readers that found a read of their completeness claim already in flight and waited on it or answered from the claim it renews.", snap.Counters["claim_reads_shared"])
 	counter("live_fills_fast_only_total", "Live cache fills of a grouping or count on a tiered namespace whose filter lies inside the fast tier's claim, so the archive was not read for them.", snap.Counters["live_fills_fast_only"])
 	counter("id_checks_skipped_total", "Inserted _ids not asked of the archive because they lie above the namespace's _id ceiling, which the evictor keeps.", snap.Counters["id_checks_skipped"])
 	// The first thing worth paging on, and it was readable only from the

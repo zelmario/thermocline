@@ -365,7 +365,24 @@ func (r *Router) ensureTieredCollection(ctx context.Context, ns string) {
 type watermarkCache struct {
 	mu      sync.RWMutex
 	entries map[string]watermarkEntry
+	// loading is the read of each namespace's claim in flight. A reader that
+	// finds the claim expired waits for it instead of starting its own. See
+	// completenessClaim.
+	loading map[string]*claimLoad
 }
+
+// claimLoad is one read of a namespace's claim, and its answer once done is
+// closed.
+type claimLoad struct {
+	done          chan struct{}
+	mark          watermark.Mark
+	known, graced bool
+}
+
+// claimRefreshAt is the age at which a read of a claim still in date starts
+// reading it again in the background, so the claim is renewed before it
+// expires instead of when it does.
+const claimRefreshAt = completenessTTL * 4 / 5
 
 type watermarkEntry struct {
 	mark    watermark.Mark
@@ -412,9 +429,13 @@ const completenessTTL = watermark.ClaimCacheTTL
 // not, and that window stays: the router is not watching for it, and the answer
 // corrects itself once the feeder has withdrawn the claim and this cache has
 // expired.
+//
+// A read of the claim in flight started before the drop, so its answer is
+// not installed, and the next reader starts a read of its own.
 func (r *Router) forgetCompleteness(ns string) {
 	r.wmCache.mu.Lock()
 	delete(r.wmCache.entries, ns)
+	delete(r.wmCache.loading, ns)
 	r.wmCache.mu.Unlock()
 }
 
@@ -484,11 +505,28 @@ func (r *Router) completenessForRead(ctx context.Context, ns string) (watermark.
 //
 // Named in full because "claim" alone means a key claim in the registry
 // everywhere else in this package.
+//
+// One read of the claim per namespace is in flight at a time. The claim
+// expired for every reader at once, so each of them read it again: on the
+// Docker test server's store, 32 clients made one read of the archive each
+// every five seconds for every tiered namespace, and every one of those
+// queries waited on it. Now the first reader to find the claim expired
+// reads it and the rest wait for that read, and a reader that finds it
+// close to expiring, past claimRefreshAt, reads it again in the background
+// while it is still answered from. A busy namespace's claim is renewed
+// before it expires, and its readers do not wait at all.
+//
+// The background read only renews the claim sooner. It never stretches
+// completenessTTL, which a narrowing of the claim relies on.
 func (r *Router) completenessClaim(ctx context.Context, ns string) (watermark.Mark, bool, bool) {
 	r.wmCache.mu.RLock()
 	e, ok := r.wmCache.entries[ns]
 	r.wmCache.mu.RUnlock()
 	if ok && time.Since(e.fetched) < completenessTTL {
+		if time.Since(e.fetched) >= claimRefreshAt && e.known &&
+			!claimReadFailedRecently(e, ok, time.Now()) {
+			r.startClaimLoad(context.Background(), ns)
+		}
 		return e.mark, e.known, false
 	}
 
@@ -502,7 +540,52 @@ func (r *Router) completenessClaim(ctx context.Context, ns string) (watermark.Ma
 		return watermark.Mark{}, false, false
 	}
 
-	mark, err := r.marks.Load(ctx, ns)
+	l := r.startClaimLoad(ctx, ns)
+	select {
+	case <-l.done:
+		return l.mark, l.known, l.graced
+	case <-ctx.Done():
+		return watermark.Mark{}, false, false
+	}
+}
+
+// startClaimLoad returns the read of ns's claim in flight, starting one if
+// there is none. It reads with ctx's values but not its cancellation, because
+// other readers may be waiting on it.
+func (r *Router) startClaimLoad(ctx context.Context, ns string) *claimLoad {
+	r.wmCache.mu.Lock()
+	if l := r.wmCache.loading[ns]; l != nil {
+		r.wmCache.mu.Unlock()
+		r.Stats.ClaimReadsShared.Add(1)
+		return l
+	}
+	if r.wmCache.loading == nil {
+		r.wmCache.loading = make(map[string]*claimLoad)
+	}
+	l := &claimLoad{done: make(chan struct{})}
+	r.wmCache.loading[ns] = l
+	r.wmCache.mu.Unlock()
+
+	r.Stats.ClaimReads.Add(1)
+	go func() {
+		l.mark, l.known, l.graced = r.readClaim(context.WithoutCancel(ctx), ns, l)
+		close(l.done)
+	}()
+	return l
+}
+
+// readClaim reads ns's claim from the archive for l, and remembers it unless
+// the claim was forgotten while it was read.
+func (r *Router) readClaim(ctx context.Context, ns string, l *claimLoad) (watermark.Mark, bool, bool) {
+	r.wmCache.mu.RLock()
+	e, ok := r.wmCache.entries[ns]
+	r.wmCache.mu.RUnlock()
+
+	load := r.marks.Load
+	if r.claimLoadForTest != nil {
+		load = r.claimLoadForTest
+	}
+	mark, err := load(ctx, ns)
 	if err != nil {
 		// An archive that cannot be reached is an archive where nothing can be
 		// evicted and no claim can be narrowed, because both of those are
@@ -527,7 +610,7 @@ func (r *Router) completenessClaim(ctx context.Context, ns string) (watermark.Ma
 			held = watermarkEntry{}
 		}
 		held.lastFail = now
-		r.rememberClaim(ns, held)
+		r.rememberLoaded(ns, held, l)
 
 		if grace := r.cfg.ClaimGrace.D(); claimWithinGrace(e, ok, grace, now) {
 			r.Stats.ClaimGraceReads.Add(1)
@@ -582,17 +665,23 @@ func (r *Router) completenessClaim(ctx context.Context, ns string) (watermark.Ma
 		r.forgetIndexes(ns)
 	}
 
-	r.rememberClaim(ns, entry)
+	r.rememberLoaded(ns, entry, l)
 	return entry.mark, entry.known, false
 }
 
-func (r *Router) rememberClaim(ns string, entry watermarkEntry) {
+// rememberLoaded remembers what load l read, if l is still the read of ns in
+// flight, and ends it.
+func (r *Router) rememberLoaded(ns string, entry watermarkEntry, l *claimLoad) {
 	r.wmCache.mu.Lock()
+	defer r.wmCache.mu.Unlock()
+	if r.wmCache.loading[ns] != l {
+		return
+	}
+	delete(r.wmCache.loading, ns)
 	if r.wmCache.entries == nil {
 		r.wmCache.entries = make(map[string]watermarkEntry)
 	}
 	r.wmCache.entries[ns] = entry
-	r.wmCache.mu.Unlock()
 }
 
 // warnAboutMissingWatermarks says out loud what an empty watermarks collection
