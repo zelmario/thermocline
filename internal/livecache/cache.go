@@ -36,6 +36,11 @@ type Cache struct {
 	// groups holds the entries of shapes with a range, by group key, so a
 	// document's values find every entry it may belong to. See groupKey.
 	groups map[string]map[*entry]struct{}
+	// counts holds each namespace's count entries, the ones a delete drops,
+	// so it does not look through every entry: tc-myr, 1ms per delete at
+	// 20,000 entries and 20ms at 100,000, under the lock every read takes,
+	// evictions included.
+	counts map[string]map[*entry]struct{}
 	// shapes are every shape asked for, per namespace, which is what an
 	// incoming change is applied against.
 	shapes map[string]map[string]*shape
@@ -389,6 +394,7 @@ func New(maxBytes int) *Cache {
 		maxBytes:     maxBytes,
 		lru:          list.New(),
 		entries:      map[string]*entry{},
+		counts:       map[string]map[*entry]struct{}{},
 		groups:       map[string]map[*entry]struct{}{},
 		shapes:       map[string]map[string]*shape{},
 		rev:          map[string]map[*entry]struct{}{},
@@ -1234,6 +1240,14 @@ func (c *Cache) link(q Query, b built) *entry {
 		e.expires = c.now().Add(tieredTTL)
 	}
 	c.entries[key] = e
+	if isCount(e) {
+		m := c.counts[sh.ns]
+		if m == nil {
+			m = map[*entry]struct{}{}
+			c.counts[sh.ns] = m
+		}
+		m[e] = struct{}{}
+	}
 	if e.grp != nil {
 		for id := range e.grp.byDoc {
 			c.addRev(id, e)
@@ -1443,6 +1457,12 @@ func (c *Cache) drop(e *entry) {
 		return
 	}
 	delete(c.entries, e.key)
+	if m := c.counts[e.shape.ns]; m != nil {
+		delete(m, e)
+		if len(m) == 0 {
+			delete(c.counts, e.shape.ns)
+		}
+	}
 	if g := c.groups[e.group]; g != nil {
 		delete(g, e)
 		if len(g) == 0 {
@@ -1473,12 +1493,14 @@ func (c *Cache) dropNS(ns string) {
 }
 
 func (c *Cache) dropCounts(ns string) {
-	for _, e := range c.entries {
-		if e.shape.ns == ns && e.shape.kind == KindCount && e.grp == nil {
-			c.drop(e)
-		}
+	for e := range c.counts[ns] {
+		c.drop(e)
 	}
 }
+
+// isCount says e is a count a delete has to drop: a number, not a grouping,
+// which keeps its documents and takes a delete down itself.
+func isCount(e *entry) bool { return e.shape.kind == KindCount && e.grp == nil }
 
 func (c *Cache) evict() {
 	for c.bytes > c.maxBytes && c.lru.Len() > 0 {
@@ -1560,8 +1582,8 @@ func (c *Cache) Apply(ch Change) {
 	case "update":
 		for _, sh := range shapes {
 			if sh.kind == KindCount && touches(ch.Updated, filterFields(sh)) {
-				for _, e := range c.entries {
-					if e.shape == sh && e.grp == nil {
+				for e := range c.counts[ch.NS] {
+					if e.shape == sh {
 						c.drop(e)
 					}
 				}

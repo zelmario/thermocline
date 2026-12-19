@@ -1399,3 +1399,75 @@ func TestFastOnlyEntrySaysSoAndCanBeForgotten(t *testing.T) {
 		t.Fatalf("hit %v, FastOnly %v: a fill that read both tiers is not fast only", hit, pos.FastOnly)
 	}
 }
+
+func countQuery(tb testing.TB, ns, cat string) Query {
+	b, err := bson.Marshal(bson.D{
+		{Key: "aggregate", Value: "products"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "category", Value: cat}}}},
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: int32(1)}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	q, ok := ParseCountAgg(ns, b)
+	if !ok {
+		tb.Fatal("countDocuments was not understood")
+	}
+	return q
+}
+
+// A delete drops the counts of its namespace from the per-namespace index,
+// and only those: tc-myr.
+func TestDeleteDropsOnlyItsNamespacesCounts(t *testing.T) {
+	c := New(1 << 24)
+	a, b := countQuery(t, "shop.products", "a"), countQuery(t, "shop.products", "b")
+	other := countQuery(t, "shop.archive", "a")
+	for _, q := range []Query{a, b, other} {
+		c.install(q, nil, true, 4)
+	}
+	for i := 0; i < 50; i++ {
+		c.install(listQuery(t, fmt.Sprintf("c%d", i), 5), nil, true, 0)
+	}
+	if n := len(c.counts["shop.products"]); n != 2 {
+		t.Fatalf("%d counts indexed for shop.products, want 2", n)
+	}
+	applyAll(c, Change{NS: "shop.products", Op: "delete", ID: strVal(t, "p7"), At: bson.Timestamp{T: 5}})
+	if _, hit := c.Get(a); hit {
+		t.Fatal("a count survived a delete in its namespace")
+	}
+	if _, hit := c.Get(b); hit {
+		t.Fatal("the second count survived a delete in its namespace")
+	}
+	if _, hit := c.Get(other); !hit {
+		t.Fatal("a delete dropped another namespace's count")
+	}
+	if _, hit := c.Get(listQuery(t, "c7", 5)); !hit {
+		t.Fatal("a delete of a document no listing held dropped a listing")
+	}
+	if len(c.counts["shop.products"]) != 0 || len(c.counts["shop.archive"]) != 1 {
+		t.Fatalf("index left at %v", c.counts)
+	}
+}
+
+// A delete with 100,000 entries cached, one of them a count.
+func BenchmarkDeleteAmongManyEntries(b *testing.B) {
+	c := New(1 << 34)
+	for i := 0; i < 100_000; i++ {
+		q, _ := ParseFind("shop.products", func() bson.Raw {
+			r, _ := bson.Marshal(bson.D{{Key: "find", Value: "products"}, {Key: "filter", Value: bson.D{{Key: "category", Value: fmt.Sprintf("c%d", i)}}},
+				{Key: "sort", Value: bson.D{{Key: "price", Value: 1}}}, {Key: "limit", Value: int32(5)}})
+			return r
+		}())
+		c.install(q, nil, true, 0)
+	}
+	q := countQuery(b, "shop.products", "a")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.install(q, nil, true, 4)
+		c.Apply(Change{NS: "shop.products", Op: "delete", ID: bson.RawValue{Type: bson.TypeInt32, Value: []byte{1, 0, 0, 0}}, At: bson.Timestamp{T: uint32(10 + i)}})
+	}
+}
+
