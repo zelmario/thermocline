@@ -92,8 +92,10 @@ if [ "$MODE" = load ]; then
     print('load:', s.count, 'orders,', (s.size / 1e9).toFixed(1) + 'GB data,', (s.storageSize / 1e9).toFixed(1) + 'GB on disk;',
       'oldest', c.find().sort({_id: 1}).limit(1).next().created_at.toISOString(), 'newest', c.find().sort({_id: -1}).limit(1).next().created_at.toISOString(),
       'indexes', c.getIndexes().map(i => i.name).join(','))" | tee -a "$OUT/progress.out"
-  h=$(health "$COLD")
-  [ "$h" = ok ] || { t "load: rsCold is $h after the load"; exit 3; }
+  # A bulk load leaves the secondaries minutes behind: give them time to catch up.
+  for i in $(seq 90); do h=$(health "$COLD"); [ "$h" = ok ] && break; sleep 10; done
+  [ "$h" = ok ] || { t "load: rsCold is $h 15 minutes after the load"; exit 3; }
+  t "load: rsCold healthy after $(( (i - 1) * 10 ))s"
   exit 0
 fi
 
