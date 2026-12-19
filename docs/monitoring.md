@@ -362,6 +362,15 @@ while nothing is held rather than going missing, for the same reason mirroring
 lag reports `+Inf`: a rule cannot watch a series that only appears once the
 thing it warns about has happened.
 
+**11. `thermocline_tier_versions_differ` at 1 for longer than an upgrade
+takes. Ticket.** The proxy reads both tiers' versions again every
+`router.version_recheck` (five minutes) and sets this while they run different
+releases or feature compatibility versions. That is expected in the middle of a
+rolling upgrade, so no rule pages on it. Left standing, it is a query using
+something new failing against the archive once its documents age out of the
+fast tier. Finish the upgrade and restart the daemons. See
+[limitations](limitations.md).
+
 ```yaml
 groups:
   - name: thermocline

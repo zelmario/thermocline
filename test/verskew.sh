@@ -23,6 +23,7 @@ HOTA=${HOTA:-28070}   # the 7.0 server
 HOTB=${HOTB:-28071}   # the 8.0 server
 HOTC=${HOTC:-28072}   # a second 8.0 server, so the control pair is equal
 PORT=${PORT:-28075}
+DPORT=${DPORT:-28076}
 DIR=$(mktemp -d /tmp/verskew.XXXXXX)
 BIN=${BIN:-$(pwd)/bin/cline}
 PASS=0; FAIL=0; declare -a FAILED
@@ -95,8 +96,9 @@ warmer:
     min_oplog_window: 1m
 router:
   listen: "127.0.0.1:$PORT"
-  dashboard: ""
+  dashboard: "127.0.0.1:$DPORT"
   completeness: archive
+  version_recheck: 2s
 YAML
 }
 
@@ -168,8 +170,33 @@ arm() { # label hotport hotset coldport coldset
   # A read whose answer is on both sides of the boundary.
   chk "  a read across both tiers answers"                "182" \
       "$(R 'print(db.getSiblingDB("probe").orders.countDocuments({}))')"
+
+  # The running recheck (router.version_recheck, 2s here). Its gauge says what
+  # the pair is from the start, and the control is where a change under a
+  # running router can be made: the archive's feature compatibility version
+  # taken down a release and back, which is what one tier's upgrade looks like
+  # from the router's side.
+  local wantd=1
+  [ "$label" = control ] && wantd=0
+  chk "  the router says whether the tiers differ"        "$wantd" "$(differ)"
+  if [ "$label" = control ]; then
+    local from=$(M $cp 'print(db.adminCommand({getParameter:1,featureCompatibilityVersion:1}).featureCompatibilityVersion.version)')
+    M $cp 'printjson(db.adminCommand({setFeatureCompatibilityVersion:"7.0",confirm:true}).ok)' >/dev/null
+    for _ in $(seq 1 15); do [ "$(differ)" = 1 ] && break; sleep 1; done
+    chk "  an archive taken to FCV 7.0 is noticed running"  "1" "$(differ)"
+    chk "  and said in the log"                             "true" \
+        "$(grep -q 'the tiers no longer run the same version.*featureCompatibilityVersion' "$DIR/$label.router.log" && echo true || echo false)"
+    chk "  and the router still answers"                    "182" \
+        "$(R 'print(db.getSiblingDB("probe").orders.countDocuments({}))')"
+    M $cp "printjson(db.adminCommand({setFeatureCompatibilityVersion:'$from',confirm:true}).ok)" >/dev/null
+    for _ in $(seq 1 15); do [ "$(differ)" = 0 ] && break; sleep 1; done
+    chk "  and back to $from, noticed again"                 "0" "$(differ)"
+    chk "  and said in the log"                             "true" \
+        "$(grep -q 'the tiers run the same version again' "$DIR/$label.router.log" && echo true || echo false)"
+  fi
   pkill -9 -f "cline.*$cfg" 2>/dev/null; sleep 1
 }
+differ() { curl -s "http://127.0.0.1:$DPORT/api/snapshot" | grep -o '"tier_versions_differ"[: ]*[0-9]*' | grep -o '[0-9]*$'; }
 
 # The control, and it comes first. Every check below is about what a release gap
 # costs, and a check that fails on an equal pair is measuring something else.

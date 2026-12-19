@@ -59,9 +59,9 @@ type Router struct {
 	log              *slog.Logger
 
 	// olderArchive holds the two releases when the archive is behind the fast
-	// tier, which only a deployment running with allow_version_skew reaches. It
-	// is read on an error path to explain what the archive refused. See
-	// archiveDialectNote.
+	// tier: a router started with allow_version_skew, or one whose archive was
+	// found behind by watchTierVersions. It is read on an error path to explain
+	// what the archive refused. See archiveDialectNote.
 	olderArchive atomic.Pointer[releaseGap]
 
 	// primary is the fast tier address raw connections are proxied to. It is
@@ -378,6 +378,10 @@ type Stats struct {
 	// cut to the first batch it asked for. See widebatch.go.
 	WideBatches     atomic.Int64
 	NarrowedBatches atomic.Int64
+	// TierVersionsDiffer is 1 while the last recheck found the tiers on
+	// different releases or feature compatibility versions. A state rather than
+	// a count. See watchTierVersions.
+	TierVersionsDiffer atomic.Int64
 	// MergeIDsUnchecked counts documents the archive returned to a merged
 	// read asked ahead that the oplog was not asked about, because the merge
 	// takes the fast tier's copy or drops them. See takeMergeSpec.
@@ -793,6 +797,7 @@ func (r *Router) Listen(ctx context.Context) error {
 		_ = ln.Close()
 	})
 	r.goSafely("reaping abandoned cursors", func() { r.reapCursors(ctx) })
+	r.goSafely("reading both tiers' versions again", func() { r.watchTierVersions(ctx) })
 	// Whether anything has ever claimed the keys the fast tier's unique indexes
 	// constrain. On an adoption nothing has, and the constraint is then not
 	// enforced against the archive at all: see warnAboutUnclaimedUniqueKeys.

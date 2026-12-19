@@ -3,6 +3,8 @@ package router
 import (
 	"strings"
 	"testing"
+
+	"github.com/zelmario/thermocline/internal/tierver"
 )
 
 // The note only exists for a deployment running with allow_version_skew, and it
@@ -56,4 +58,30 @@ func TestArchiveDialectNote(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestVersionDrift pins what the running recheck calls a difference: the same
+// two things the start refuses on, and not a patch level.
+func TestVersionDrift(t *testing.T) {
+	v := func(text string, parts ...int32) tierver.Version { return tierver.Version{Text: text, Parts: parts} }
+	cases := []struct {
+		name            string
+		hot, cold       tierver.Version
+		hotFCV, coldFCV string
+		fcvKnown        bool
+		want            string
+	}{
+		{"same release and fcv", v("8.0.4", 8, 0, 4), v("8.0.4", 8, 0, 4), "8.0", "8.0", true, ""},
+		{"patch levels differ", v("8.0.26", 8, 0, 26), v("8.0.4", 8, 0, 4), "8.0", "8.0", true, ""},
+		{"release differs", v("8.0.4", 8, 0, 4), v("7.0.30", 7, 0, 30), "8.0", "7.0", true,
+			"release: fast tier 8.0.4, archive 7.0.30"},
+		{"fcv differs", v("8.0.4", 8, 0, 4), v("8.0.4", 8, 0, 4), "8.0", "7.0", true,
+			"featureCompatibilityVersion: fast tier 8.0, archive 7.0"},
+		{"fcv unreadable", v("8.0.4", 8, 0, 4), v("8.0.4", 8, 0, 4), "", "", false, ""},
+	}
+	for _, c := range cases {
+		if got := versionDrift(c.hot, c.cold, c.hotFCV, c.coldFCV, c.fcvKnown); got != c.want {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
 }

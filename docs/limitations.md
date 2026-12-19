@@ -1839,22 +1839,30 @@ Part of [Thermocline](../README.md).
   a change stream carries for a time series collection is its bucket collection,
   which nothing here mirrors, and a view has no documents of its own.
 
-- **Neither tier's version is looked at again after the daemons start.** Both
+- **A tier upgraded while the daemons run is reported, not refused.** Both
   tiers must run the same MongoDB release and the same feature compatibility
-  version, and every daemon refuses to start otherwise. That check runs once.
+  version, and every daemon refuses to start otherwise.
 
-  So an upgrade of one tier while the daemons are running is not noticed. The
-  pair they refused to start against is the pair they will happily go on serving
-  until something restarts them. The exposure is the one that made the rule:
-  everything the proxy needs of a tier goes to the fast one, and the archive
-  only ever runs the client's own pipeline, so what breaks is a stage or operator
-  newer than the archive, and it breaks with the archive's own error naming a
-  stage the application has always used.
+  A running router reads both again every `router.version_recheck`, five
+  minutes by default. When they stop agreeing it says so once, naming what
+  differs, and `thermocline_tier_versions_differ` is 1 until they agree again,
+  which it also logs. From the first recheck on, an archive error that looks
+  like the older release refusing a query carries a note naming both releases,
+  which before was given only to a router started with `allow_version_skew`.
+  Measured in `test/verskew.sh` on an equal 8.0 pair: the archive's feature
+  compatibility version taken to 7.0 under a running router was reported within
+  the two-second recheck the suite sets, reads went on answering, and the return
+  to 8.0 was reported the same way.
 
-  It is deliberate rather than missed. Re-checking on a timer and halting would
-  take the system down in the middle of a rolling upgrade, which is the one
-  moment the versions are legitimately unequal. **Upgrade both tiers, then
-  restart the daemons**, and they will tell you at once if the pair is wrong.
+  It halts nothing, on purpose. Halting on a recheck would take the deployment
+  down in the middle of a rolling upgrade, which is the one moment the versions
+  are legitimately unequal. The exposure during that window is the one that made
+  the rule: everything the proxy needs of a tier goes to the fast one, and the
+  archive only ever runs the client's own pipeline, so what breaks is a stage or
+  operator newer than the archive, and it breaks with the archive's own error.
+  The feeder and the other daemons check only at start. **Upgrade both tiers,
+  then restart the daemons**, and they will tell you at once if the pair is
+  wrong.
 
   **Upgrade the archive first.** The window where the two are unequal is
   unavoidable, and which way round it runs is not. The exposure above is one

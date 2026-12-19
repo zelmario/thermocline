@@ -201,6 +201,10 @@ type RouterConfig struct {
 	// mongos holds the same answer for userCacheInvalidationIntervalSecs, 30
 	// seconds by default.
 	PrivilegesTTL Duration `yaml:"privileges_ttl"`
+	// VersionRecheck is how often a running router reads both tiers' versions
+	// again, to say when they stop agreeing. It warns and stops nothing: the
+	// start is the only place a mismatch is refused. Zero turns it off.
+	VersionRecheck Duration `yaml:"version_recheck"`
 	// ArchiveReadsFrom is where an application's read of one archived
 	// document by _id is sent: "primary", the default, or "secondary", which
 	// sends it to a secondary of the archive with afterClusterTime set to the
@@ -648,6 +652,7 @@ func Default() Config {
 			Freshness:      FreshnessStrict,
 			CopyUpReads:    CopyUpRepeated,
 			PrivilegesTTL:  Duration(time.Second),
+			VersionRecheck: Duration(5 * time.Minute),
 			LiveCache:      LiveCacheConfig{MaxBytes: 256 << 20},
 			CopyUpWindow:   Duration(10 * time.Minute),
 			MessageTimeout: Duration(2 * time.Minute),
@@ -1059,6 +1064,9 @@ func (r RouterConfig) Validate() error {
 	}
 	if r.PrivilegesTTL < 0 {
 		return fmt.Errorf("router.privileges_ttl must not be negative, got %s", r.PrivilegesTTL.D())
+	}
+	if r.VersionRecheck < 0 {
+		return fmt.Errorf("router.version_recheck must not be negative, got %s", r.VersionRecheck.D())
 	}
 	switch {
 	case r.ArchiveWait < 0:

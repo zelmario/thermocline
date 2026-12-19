@@ -308,6 +308,12 @@ router:
   # behind for good is not helped by any wait.
   # archive_wait: 5s
 
+  # How often a running router reads both tiers' versions again. A pair that
+  # stops agreeing, one tier upgraded under it, is logged and published as
+  # thermocline_tier_versions_differ; nothing is stopped, because that is also
+  # the middle of a rolling upgrade. 0 turns it off.
+  # version_recheck: 5m
+
   # How long a copied-up document is protected from the evictor.
   residency: 30d
 

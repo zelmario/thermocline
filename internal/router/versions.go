@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/zelmario/thermocline/internal/pairing"
 	"github.com/zelmario/thermocline/internal/tierver"
@@ -40,6 +41,94 @@ func (r *Router) rememberReleases(ctx context.Context) {
 		return
 	}
 	r.olderArchive.Store(&releaseGap{hot: hot.Release(), cold: cold.Release()})
+}
+
+// watchTierVersions reads both tiers' versions again for as long as the router
+// runs, and says when they stop agreeing and when they agree again.
+//
+// The start is the only place a mismatch is refused. Halting here instead would
+// take the deployment down in the middle of every rolling upgrade, which is the
+// one moment the versions are legitimately unequal, so this warns and halts
+// nothing. What it closes is the silence: an upgrade of one tier while the
+// daemons run used to go unnoticed until a restart refused the pair, and a query
+// using something new failed against the archive with nothing in the log about
+// versions. Read every router.version_recheck (five minutes),
+// thermocline_tier_versions_differ is 1 for as long as that lasts, and
+// archiveDialectNote explains an archive refusal from the first recheck on, not
+// only on a router started with allow_version_skew.
+func (r *Router) watchTierVersions(ctx context.Context) {
+	last := r.recheckTierVersions(ctx, "", true)
+	every := r.cfg.VersionRecheck.D()
+	if every <= 0 {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			last = r.recheckTierVersions(ctx, last, false)
+		}
+	}
+}
+
+// recheckTierVersions reads both tiers once and returns what differs, logging a
+// change from last unless quiet. A tier it cannot read leaves the state as it
+// was: a connection problem is not news about versions.
+func (r *Router) recheckTierVersions(ctx context.Context, last string, quiet bool) string {
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	hot, hotOK := tierver.Read(rctx, r.hot)
+	cold, coldOK := tierver.Read(rctx, r.cold)
+	if !hotOK || !coldOK {
+		return last
+	}
+	hotFCV, hotFCVOK := tierver.ReadFCV(rctx, r.hot)
+	coldFCV, coldFCVOK := tierver.ReadFCV(rctx, r.cold)
+	state := versionDrift(hot, cold, hotFCV, coldFCV, hotFCVOK && coldFCVOK)
+
+	if !tierver.SameRelease(hot.Parts, cold.Parts) && tierver.Compare(cold.Parts, hot.Parts) < 0 {
+		r.olderArchive.Store(&releaseGap{hot: hot.Release(), cold: cold.Release()})
+	} else {
+		r.olderArchive.Store(nil)
+	}
+	if state != "" {
+		r.Stats.TierVersionsDiffer.Store(1)
+	} else {
+		r.Stats.TierVersionsDiffer.Store(0)
+	}
+
+	if quiet || state == last {
+		return state
+	}
+	if state != "" {
+		r.log.Warn("the tiers no longer run the same version", "differs", state,
+			"effect", "a read the fast tier cannot answer in full is sent to the archive as the "+
+				"application wrote it, so a query using anything the archive does not understand "+
+				"fails once the documents it reads have aged out of the fast tier",
+			"action", "finish the upgrade: the archive first, then the fast tier, then restart the "+
+				"daemons. Nothing is stopped meanwhile, because this is also what the middle of a "+
+				"rolling upgrade looks like")
+	} else {
+		r.log.Info("the tiers run the same version again", "fast_tier", hot.Text, "archive", cold.Text)
+	}
+	return state
+}
+
+// versionDrift says what differs between the tiers in the terms the start check
+// refuses on, the major.minor release and then the feature compatibility
+// version, or "" when nothing does. A patch level is not a difference: see
+// tierver.SameRelease.
+func versionDrift(hot, cold tierver.Version, hotFCV, coldFCV string, fcvKnown bool) string {
+	if !tierver.SameRelease(hot.Parts, cold.Parts) {
+		return "release: fast tier " + hot.Text + ", archive " + cold.Text
+	}
+	if fcvKnown && hotFCV != coldFCV {
+		return "featureCompatibilityVersion: fast tier " + hotFCV + ", archive " + coldFCV
+	}
+	return ""
 }
 
 // releaseGap is the pair of releases, when the archive is behind.
