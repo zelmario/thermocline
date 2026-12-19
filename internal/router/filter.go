@@ -217,6 +217,14 @@ func boundInFilter(filter bson.Raw, ageField string, known bool, depth int) (tim
 			continue
 		}
 
+		// A $expr is read only where its bound is sound: see exprBound.
+		if e.Key() == "$expr" {
+			if t, ok := exprBound(e.Value(), ageField, depth+1); ok {
+				take(t)
+			}
+			continue
+		}
+
 		if e.Key() != want {
 			continue
 		}

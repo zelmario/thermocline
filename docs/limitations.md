@@ -1394,27 +1394,35 @@ Part of [Thermocline](../README.md).
   treat `create`, `createIndexes` and unexplained inserts on a tiered namespace
   as possible tiering activity rather than the application's.
 
-- **A filter written with `$expr` never bounds a query, so it is always answered
-  by the archive.** The proxy decides whether the fast tier can answer a read
-  alone by reading a lower bound out of the filter, in the dimension the
-  namespace ages by. It reads that bound from the age field's own predicate:
-  `{createdAt: {$gte: T}}` and the `$and` and `$or` forms around it.
-  `{$expr: {$gte: ["$createdAt", T]}}` says the same thing to mongod and nothing
-  to this, because the field name is an argument inside an expression rather
-  than a key in the filter.
+- **A filter written with `$expr` bounds a query only when it caps the age
+  field from above too.** The proxy decides whether the fast tier can answer a
+  read alone by reading a lower bound out of the filter, in the dimension the
+  namespace ages by: `{createdAt: {$gte: T}}` and the `$and` and `$or` forms
+  around it. Since 2026-12-19 it also reads `$expr`, but not the same way.
 
-  Nothing wrong is returned. The query reaches the archive and comes back whole,
-  which is the safe direction, and the cost is the whole optimisation for that
-  query: on a large archive that is the difference between seeking and scanning.
-  Measured against `lowerTimeBound` directly, plain and nested inside `$and`:
-  neither is bounded.
+  A predicate is bracketed by type, and an expression is not. Measured on 8.0
+  with eight documents whose `createdAt` held a recent date, an old date, a
+  Timestamp, a regex, MaxKey, a string, an array and nothing:
 
-  Write the bound as an ordinary predicate where the query allows it. `$expr` is
-  needed to compare two fields of the same document, and a comparison against a
-  constant is not that. Closing it properly means reading `$expr` arguments of
-  the shape `["$field", constant]`, which is a narrow case of an expression
-  language this does not otherwise parse, and it has not been worth it against
-  rewriting the query.
+  ```
+  {createdAt: {$gte: T}}                                   [1, 7]
+  {$expr: {$gte: ["$createdAt", T]}}                       [1, 3, 4, 5]
+  {$expr: {$and: [{$gte: ["$createdAt", T]},
+                  {$lt:  ["$createdAt", T2]}]}}            [1]
+  ```
+
+  The `$expr` lower bound also matches every value whose type sorts above a
+  date, and no completeness claim covers those. In an adoption they live in the
+  archive alone, so reading that `$gte` as a bound would answer short: with the
+  proxy doing exactly that, `test/testquery.sh` got 2 where MongoDB returns 3.
+  So a `$expr` bounds a read when it also caps the field in the same type, since
+  nothing of another type sorts between two dates: a `$gte` or `$gt` with a `$lt`
+  or `$lte`, an `$eq`, or an `$in` over dates alone, either way round, through
+  `$and` and `$or`, with `$literal` read. A `$expr` with a lower bound only still
+  goes to the archive, which is right rather than slow.
+
+  For a bound the fast tier can use, write it as an ordinary predicate, or give
+  the `$expr` a date cap. A bound computed from `$$NOW` is not read.
 
 - **A claim declared by hand past the counting budget is recorded unchecked.**
   `cline watermark --complete-all` says the fast tier holds every document there

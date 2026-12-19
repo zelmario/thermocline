@@ -728,6 +728,17 @@ chk "a bound inside the claim still agrees"  \
 chk "the newest three as a pipeline agree" \
     "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.aggregate([{\$match:{_tcDeletedAt:{\$exists:false}}},{\$sort:{createdAt:-1}},{\$limit:3}]).toArray().map(function (d) { return String(d._id) }).join(','))")" \
     "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.aggregate([{\$sort:{createdAt:-1}},{\$limit:3}]).toArray().map(function (d) { return String(d._id) }).join(','))")"
+# The same bound written as a $expr. An aggregation $gte against a date is not
+# bracketed by type: it also matches the Timestamp, which sorts above every date,
+# and the fast tier does not hold it. So a lower bound alone in a $expr is not a
+# bound, and this answer has to come from the archive. A range capped by a date
+# is one, since nothing of another type sorts between two dates. See exprbound.go.
+chk "a \$expr lower bound alone agrees, Timestamp included" \
+    "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({\$expr:{\$gte:['\$createdAt', new Date('$T1')]},_tcDeletedAt:{\$exists:false}}))")" \
+    "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({\$expr:{\$gte:['\$createdAt', new Date('$T1')]}}))")"
+chk "a \$expr range capped by a date agrees" \
+    "$(C "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({\$expr:{\$and:[{\$gte:['\$createdAt', new Date('$T1')]},{\$lt:['\$createdAt', new Date(Date.now()+86400000)]}]},_tcDeletedAt:{\$exists:false}}))")" \
+    "$(R "print(db.getSiblingDB(process.env.TC_DB).$TNS.countDocuments({\$expr:{\$and:[{\$gte:['\$createdAt', new Date('$T1')]},{\$lt:['\$createdAt', new Date(Date.now()+86400000)]}]}}))")"
 chk "and with readConcern snapshot they are refused, not short" "refused" \
     "$(R "try { const r = db.getSiblingDB(process.env.TC_DB).runCommand({aggregate:'$TNS', pipeline:[{\$sort:{createdAt:-1}},{\$limit:3}], cursor:{}, readConcern:{level:'snapshot'}}); print(r.ok ? r.cursor.firstBatch.map(function (d) { return String(d._id) }).join(',') : (/snapshot/.test(r.errmsg) ? 'refused' : r.errmsg)) } catch (e) { print(/snapshot/.test(e.message) ? 'refused' : e.message) }")"
 stopDaemons
