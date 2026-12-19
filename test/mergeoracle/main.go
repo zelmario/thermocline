@@ -178,9 +178,16 @@ func main() {
 		}
 	}()
 
-	filter := bson.D{{Key: "customer_id", Value: cust}, {Key: "status", Value: "pending"}}
 	opts := options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(int64(*limit))
 	for r := 0; r < *readers; r++ {
+		// Half the readers ask for the shipped orders: a status change moves
+		// an order into that answer, where nothing held it before, which a
+		// cache has to see as well as an order leaving the pending one.
+		status := "pending"
+		if r%2 == 1 {
+			status = "shipped"
+		}
+		filter := bson.D{{Key: "customer_id", Value: cust}, {Key: "status", Value: status}}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -202,7 +209,7 @@ func main() {
 					continue
 				}
 				reads.Add(1)
-				if msg := judge(b, sent, replied, got, *limit); msg != "" {
+				if msg := judge(b, status, sent, replied, got, *limit); msg != "" {
 					wrong.Add(1)
 					fmt.Printf("WRONG at %s: %s\n", sent.Format("15:04:05.000"), msg)
 				}
@@ -218,7 +225,7 @@ func main() {
 }
 
 // judge says what is wrong with one read, or "".
-func judge(b *book, sent, replied time.Time, got []struct {
+func judge(b *book, status string, sent, replied time.Time, got []struct {
 	ID     bson.ObjectID `bson:"_id"`
 	At     bson.DateTime `bson:"created_at"`
 	Status string        `bson:"status"`
@@ -232,8 +239,8 @@ func judge(b *book, sent, replied time.Time, got []struct {
 			return fmt.Sprintf("order %s twice", g.ID.Hex())
 		}
 		seen[g.ID] = true
-		if g.Status != "pending" {
-			return fmt.Sprintf("order %s is %q in a read of pending", g.ID.Hex(), g.Status)
+		if g.Status != status {
+			return fmt.Sprintf("order %s is %q in a read of %s", g.ID.Hex(), g.Status, status)
 		}
 		if i > 0 && int64(g.At) > int64(got[i-1].At) {
 			return "not sorted newest first"
@@ -242,9 +249,12 @@ func judge(b *book, sent, replied time.Time, got []struct {
 		if o == nil {
 			return fmt.Sprintf("order %s was never written", g.ID.Hex())
 		}
-		if !o.shipAcked.IsZero() && o.shipAcked.Before(sent) {
+		if status == "pending" && !o.shipAcked.IsZero() && o.shipAcked.Before(sent) {
 			return fmt.Sprintf("order %s shipped %s before the read was sent, returned as pending",
 				g.ID.Hex(), sent.Sub(o.shipAcked))
+		}
+		if status == "shipped" && (o.shipSent.IsZero() || o.shipSent.After(replied)) {
+			return fmt.Sprintf("order %s returned as shipped before its change was sent", g.ID.Hex())
 		}
 		if o.insSent.After(replied) {
 			return fmt.Sprintf("order %s returned before it was sent", g.ID.Hex())
@@ -253,15 +263,25 @@ func judge(b *book, sent, replied time.Time, got []struct {
 	if len(got) == limit {
 		last = int64(got[len(got)-1].At)
 	}
-	// Pending for the whole read: acknowledged before it was sent, and no
-	// change sent before it was answered.
+	// Settled for the whole read. Pending: acknowledged before it was sent,
+	// and no change sent before it was answered. Shipped: the change
+	// acknowledged before it was sent.
 	var missing []string
 	for id, o := range b.orders {
-		if seen[id] || o.insAck.IsZero() || !o.insAck.Before(sent) {
+		if seen[id] {
 			continue
 		}
-		if !o.shipSent.IsZero() && o.shipSent.Before(replied) {
-			continue
+		if status == "shipped" {
+			if o.shipAcked.IsZero() || !o.shipAcked.Before(sent) {
+				continue
+			}
+		} else {
+			if o.insAck.IsZero() || !o.insAck.Before(sent) {
+				continue
+			}
+			if !o.shipSent.IsZero() && o.shipSent.Before(replied) {
+				continue
+			}
 		}
 		if o.at > last {
 			missing = append(missing, fmt.Sprintf("%s@%d", id.Hex(), o.at))
@@ -269,7 +289,7 @@ func judge(b *book, sent, replied time.Time, got []struct {
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return fmt.Sprintf("%d pending orders left out ahead of the last returned (%d returned): %v", len(missing), len(got), missing)
+		return fmt.Sprintf("%d %s orders left out ahead of the last returned (%d returned): %v", len(missing), status, len(got), missing)
 	}
 	return ""
 }

@@ -82,7 +82,10 @@ type Cache struct {
 	// the write inherits. sweeps counts calls to Advance between clean-ups of
 	// queues nobody looked at.
 	pendingEntry, pendingDoc, pendingCount, classified map[string][]pendingWrite
-	sweeps                                             int
+	// pendingShape holds every entry of a shape that filters or sorts by a
+	// field a write by _id changed, by shapeKey. See NoteWrites.
+	pendingShape map[string][]pendingWrite
+	sweeps       int
 	// maxStale is how long an acknowledged write may go unapplied while the
 	// cache still answers. Zero is read-your-writes. See SetMaxStaleness.
 	maxStale time.Duration
@@ -406,6 +409,7 @@ func New(maxBytes int) *Cache {
 		pendingEntry: map[string][]pendingWrite{},
 		pendingDoc:   map[string][]pendingWrite{},
 		pendingCount: map[string][]pendingWrite{},
+		pendingShape: map[string][]pendingWrite{},
 		classified:   map[string][]pendingWrite{},
 		now:          time.Now,
 		readers:      map[string]map[string]time.Time{},
@@ -562,16 +566,26 @@ func (c *Cache) NoteWrites(notes []WriteNote, at bson.Timestamp) {
 			c.pending[n.NS] = c.noteWrite(c.pending[n.NS], at)
 			continue
 		}
+		// A change to a field a shape filters or sorts by can move the
+		// document into entries of that shape that do not hold it yet, so
+		// it holds the whole shape. It held the whole namespace: on a store
+		// whose back office lists pending orders, every status change held
+		// every cached read of orders, and with no staleness bound the live
+		// cache answered 36 of 36,000 reads in a run on the Docker test
+		// server. Every other entry is held by the documents it holds, as
+		// below. tc-2y3.
+		//
+		// A count or a grouping cannot see its documents one by one, and
+		// was held by every write that named one. An update can change one
+		// only through a field it filters, groups or accumulates by, so it
+		// holds those shapes; a delete still holds every count. On the same
+		// store that held every dashboard for every status change.
 		shapes := c.shapes[n.NS]
-		whole := false
 		for _, sh := range shapes {
-			if touches(n.Fields, filterFields(sh)) || touches(n.Fields, sortFields(sh)) {
-				whole = true
+			if touchesTop(n.Fields, usedFields(sh)) {
+				k := shapeKey(sh)
+				c.pendingShape[k] = c.noteWrite(c.pendingShape[k], at)
 			}
-		}
-		if whole {
-			c.pending[n.NS] = c.noteWrite(c.pending[n.NS], at)
-			continue
 		}
 		c.classified[n.NS] = c.noteWrite(c.classified[n.NS], at)
 		for _, id := range n.IDs {
@@ -583,7 +597,8 @@ func (c *Cache) NoteWrites(notes []WriteNote, at bson.Timestamp) {
 			dk := n.NS + "\x00" + k
 			c.pendingDoc[dk] = c.noteWrite(c.pendingDoc[dk], at)
 		}
-		if len(n.IDs) > 0 {
+		// A delete, or an update this cannot read the fields of.
+		if len(n.IDs) > 0 && len(n.Fields) == 0 {
 			c.pendingCount[n.NS] = c.noteWrite(c.pendingCount[n.NS], at)
 		}
 		for _, d := range n.Docs {
@@ -607,6 +622,50 @@ func (c *Cache) NoteWrites(notes []WriteNote, at bson.Timestamp) {
 		}
 	}
 }
+
+// usedFields are the fields a shape's answer depends on, besides the
+// documents it holds: what it filters and sorts by, and for a grouping what
+// it unwinds, groups and accumulates by.
+func usedFields(sh *shape) []string {
+	out := append(append([]string(nil), filterFields(sh)...), sortFields(sh)...)
+	if g := sh.group; g != nil {
+		if g.Unwind != "" {
+			out = append(out, g.Unwind)
+		}
+		if g.ID.kind != exprConst {
+			out = append(out, g.ID.path)
+		}
+		for _, a := range g.Accs {
+			if a.path != "" {
+				out = append(out, a.path)
+			}
+		}
+	}
+	return out
+}
+
+// touchesTop is touches compared by top-level field on both sides, since
+// a grouping's paths can be dotted: an update of items.qty touches a sum of
+// items.qty, and one of items touches it too.
+func touchesTop(updated, fields []string) bool {
+	tops := make([]string, len(fields))
+	for i, f := range fields {
+		tops[i] = topField(f)
+	}
+	return touches(updated, tops)
+}
+
+func topField(f string) string {
+	for i := 0; i < len(f); i++ {
+		if f[i] == '.' {
+			return f[:i]
+		}
+	}
+	return f
+}
+
+// shapeKey names a shape in pendingShape.
+func shapeKey(sh *shape) string { return sh.ns + "\x00" + sh.id }
 
 // filterFields are the fields a shape filters by, equality and range.
 func filterFields(sh *shape) []string {
@@ -701,7 +760,7 @@ func (c *Cache) sweep() {
 		}
 	}
 
-	for _, m := range []map[string][]pendingWrite{c.pendingEntry, c.pendingDoc, c.pendingCount, c.classified} {
+	for _, m := range []map[string][]pendingWrite{c.pendingEntry, c.pendingDoc, c.pendingCount, c.classified, c.pendingShape} {
 		for k, q := range m {
 			stale := true
 			for _, w := range q {
@@ -769,7 +828,7 @@ func after(a, b bson.Timestamp) bool {
 // entryFresh reports whether the writes classified to an entry let it answer.
 // See NoteWrites. Called with mu held.
 func (c *Cache) entryFresh(e *entry, q Query, now time.Time) bool {
-	if !c.fresh(c.pendingEntry, e.key, now) {
+	if !c.fresh(c.pendingEntry, e.key, now) || !c.fresh(c.pendingShape, shapeKey(e.shape), now) {
 		return false
 	}
 	// An insert is noted against the group, not knowing which bounds hold it.
@@ -986,15 +1045,17 @@ func (c *Cache) requestFill(q Query, sid string) {
 
 // shapeUse is how one shape has been asked for since it was last judged.
 type shapeUse struct {
-	lookups, hits int
-	restUntil     time.Time
+	lookups, hits, fills int
+	restUntil            time.Time
 }
 
-// Rest tuning. A shape is judged every restSample lookups; one answered fewer
-// than restHitPermille of them is filled for no one for restFor, then judged
-// again with fills back on.
+// Rest tuning. A shape is judged every restSample lookups or every
+// restFillSample fills; one answered fewer than restHitPermille of its
+// lookups, or fewer times than it was filled, is filled for no one for
+// restFor, then judged again with fills back on.
 const (
 	restSample       = 20000
+	restFillSample   = 500
 	restHitPermille  = 10
 	restFor          = 10 * time.Minute
 	maxShapesCounted = 10000
@@ -1023,13 +1084,26 @@ func (c *Cache) rest(sid string) *shapeUse {
 	}
 	u.lookups++
 	if u.lookups >= restSample {
-		if u.hits*1000 < u.lookups*restHitPermille && !c.now().Before(u.restUntil) {
-			u.restUntil = c.now().Add(restFor)
-			c.Rests.Add(1)
-		}
-		u.lookups, u.hits = 0, 0
+		c.judge(u)
 	}
 	return u
+}
+
+// judge puts a shape to rest when its fills did not pay. Called with mu held.
+//
+// A fill costs what the miss that asked for it did: on a tiered namespace a
+// read of both tiers. An entry answered fewer times than its shape was filled
+// read more than it saved. On the Docker test server's store, "my orders"
+// answered 12% of its lookups, well above restHitPermille, from 7,392 fills
+// for 2,635 hits, so the cache added 4,757 reads of both tiers a run, and was
+// never rested.
+func (c *Cache) judge(u *shapeUse) {
+	if !c.now().Before(u.restUntil) &&
+		(u.hits*1000 < u.lookups*restHitPermille || u.hits < u.fills) {
+		u.restUntil = c.now().Add(restFor)
+		c.Rests.Add(1)
+	}
+	u.lookups, u.hits, u.fills = 0, 0, 0
 }
 
 // admitWindow is how soon a tiered entry must be missed again to be filled.
@@ -1267,6 +1341,12 @@ func (c *Cache) link(q Query, b built) *entry {
 	e.el = c.lru.PushFront(e)
 	c.bytes += e.bytes
 	c.Fills.Add(1)
+	if u := c.use[q.shapeID()]; u != nil {
+		u.fills++
+		if u.fills >= restFillSample {
+			c.judge(u)
+		}
+	}
 	return e
 }
 

@@ -1471,3 +1471,72 @@ func BenchmarkDeleteAmongManyEntries(b *testing.B) {
 	}
 }
 
+// A count is held by an update only through a field it filters by, and by
+// every delete: tc-2y3, every status change of a store held every report.
+func TestCountsHeldOnlyByTheirFields(t *testing.T) {
+	c := New(1 << 20)
+	c.SetMaxStaleness(0)
+	q := countQuery(t, "shop.products", "a")
+	c.install(q, nil, true, 4)
+	other := listQuery(t, "z", 2)
+	c.install(other, nil, true, 0)
+	c.Advance(bson.Timestamp{T: 10})
+	served := func(q Query) bool { _, hit := c.Get(q); return hit }
+	if !served(q) {
+		t.Fatal("not installed")
+	}
+	note := func(fields []string, at uint32) {
+		c.NoteWrites([]WriteNote{{NS: "shop.products", IDs: []bson.RawValue{strVal(t, "p1")}, Fields: fields}}, bson.Timestamp{T: at})
+	}
+	note([]string{"stock"}, 20)
+	if !served(q) {
+		t.Fatal("a count over category was held by a stock change")
+	}
+	note([]string{"category"}, 30)
+	if served(q) {
+		t.Fatal("a count over category was served before the stream applied a category change")
+	}
+	if served(other) {
+		t.Fatal("a category change, which can move the document into any category, left a listing by category served")
+	}
+	c.Advance(bson.Timestamp{T: 30})
+	if !served(q) {
+		t.Fatal("still held after the stream applied the write")
+	}
+	note(nil, 40)
+	if served(q) {
+		t.Fatal("a count was served before the stream applied a delete")
+	}
+}
+
+// A shape filled more often than it is answered from rests even when it hits
+// more than restHitPermille: its fills read more than its hits saved.
+func TestShapeFilledMoreThanItHitsRests(t *testing.T) {
+	c := New(1 << 26)
+	for i := range restFillSample {
+		q := listQuery(t, fmt.Sprintf("c%d", i), 3)
+		c.Get(q)
+		c.install(q, []bson.Raw{raw(t, product(fmt.Sprintf("p%d", i), fmt.Sprintf("c%d", i), 1))}, true, 0)
+		if i%4 == 0 {
+			if _, hit := c.Get(q); !hit {
+				t.Fatal("an installed listing missed")
+			}
+		}
+	}
+	if got := c.Rests.Load(); got != 1 {
+		t.Fatalf("a shape hit a quarter as often as it was filled was rested %d times, want 1", got)
+	}
+
+	// One hit per fill pays for itself.
+	c2 := New(1 << 26)
+	for i := range restFillSample {
+		q := listQuery(t, fmt.Sprintf("c%d", i), 3)
+		c2.Get(q)
+		c2.install(q, []bson.Raw{raw(t, product(fmt.Sprintf("p%d", i), fmt.Sprintf("c%d", i), 1))}, true, 0)
+		c2.Get(q)
+		c2.Get(q)
+	}
+	if got := c2.Rests.Load(); got != 0 {
+		t.Fatalf("a shape answered twice per fill was rested %d times", got)
+	}
+}
