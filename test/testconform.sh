@@ -345,6 +345,14 @@ same 'skip() and limit()' 'print(JSON.stringify(COLL.find({}).sort({n:1}).skip(8
 same 'project()'          "print(JSON.stringify(COLL.find({}).projection({name:1,_id:0})$S"
 same 'countDocuments()'   'print(COLL.countDocuments({}))'
 same 'countDocuments() filtered' 'print(COLL.countDocuments({grp:"beta"}))'
+# The total of a counting pipeline takes the type of the 1 it sums: a double
+# for 1.0, a long for NumberLong(1). JSON prints 10 for all three, so the type
+# is read with the value unpromoted. This fixture has no tombstone index, so it
+# does not reach the count by subtraction where tc-1fg was (see countsub.go);
+# it holds the other paths to mongod's types.
+for one in '1' 'NumberLong(1)' 'Double(1)'; do
+  same "counting pipeline, \$sum: $one" "const d=COLL.aggregate([{\$match:{grp:'beta'}},{\$group:{_id:null,n:{\$sum:$one}}}],{promoteValues:false}).toArray()[0]; print(d.n._bsontype+' '+d.n.valueOf())"
+done
 same 'distinct()'         'print(JSON.stringify(COLL.distinct("grp").sort()))'
 same 'distinct() on array' 'print(JSON.stringify(COLL.distinct("tags").sort()))'
 same 'distinct() with query' 'print(JSON.stringify(COLL.distinct("grp",{n:{$gt:12}}).sort()))'

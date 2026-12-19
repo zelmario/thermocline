@@ -48,7 +48,7 @@ func TestCountDocumentsShape(t *testing.T) {
 	}
 	for _, c := range cases {
 		raw, _ := bson.Marshal(bson.D{{Key: "aggregate", Value: "c"}, {Key: "pipeline", Value: c.pipe}})
-		_, _, _, got := countDocumentsShape(raw)
+		_, _, _, _, got := countDocumentsShape(raw)
 		if got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
@@ -56,5 +56,37 @@ func TestCountDocumentsShape(t *testing.T) {
 	raw, _ := bson.Marshal(bson.D{{Key: "aggregate", Value: "c"}, {Key: "pipeline", Value: bson.A{}}, {Key: "hint", Value: "_id_"}})
 	if subtractable(raw) {
 		t.Errorf("a hint is not subtractable")
+	}
+}
+
+// The total takes the type of the 1 summed, as mongod types it: tc-1fg, a
+// {$sum: 1.0} answered as an int where mongod 8.0 answers a double.
+func TestCountValueTakesTheSummedType(t *testing.T) {
+	g := func(sum any) bson.Raw {
+		raw, _ := bson.Marshal(bson.D{{Key: "aggregate", Value: "c"}, {Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "n", Value: bson.D{{Key: "$sum", Value: sum}}}}}}}}})
+		return raw
+	}
+	for _, c := range []struct {
+		name string
+		sum  any
+		n    int64
+		want any
+	}{
+		{"int", int32(1), 7, int32(7)},
+		{"int past int32", int32(1), 1 << 40, int64(1 << 40)},
+		{"long", int64(1), 7, int64(7)},
+		{"double", 1.0, 7, 7.0},
+	} {
+		_, _, _, one, ok := countDocumentsShape(g(c.sum))
+		if !ok {
+			t.Fatalf("%s: not a count", c.name)
+		}
+		if got := countValue(c.n, one); got != c.want {
+			t.Errorf("%s: %T %v, want %T %v", c.name, got, got, c.want, c.want)
+		}
+	}
+	if _, _, _, _, ok := countDocumentsShape(g(bson.NewDecimal128(0, 1))); ok {
+		t.Error("a decimal 1 was taken as a count")
 	}
 }

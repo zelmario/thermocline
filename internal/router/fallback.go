@@ -384,14 +384,14 @@ func (c *conn) answerFromArchive(ctx context.Context, msg *wire.Message, db, col
 	// countDocuments, counted from indexes rather than by fetching every
 	// match to look for the deletion mark. See countsub.go.
 	if _, isAgg := lookupString(cmd, "aggregate"); isAgg && hintPred == nil && batchSize != 0 && subtractable(cmd) {
-		if filter, gid, field, shaped := countDocumentsShape(cmd); shaped && c.tombstoneIndexReady(ctx, db, coll) {
+		if filter, gid, field, one, shaped := countDocumentsShape(cmd); shaped && c.tombstoneIndexReady(ctx, db, coll) {
 			n, cerr := c.countBySubtraction(ctx, db, coll, filter, rewritten)
 			if cerr != nil {
 				return nil, cerr
 			}
 			batch := bson.A{}
 			if n > 0 {
-				batch = append(batch, bson.D{{Key: "_id", Value: gid}, {Key: field, Value: countValue(n)}})
+				batch = append(batch, bson.D{{Key: "_id", Value: gid}, {Key: field, Value: countValue(n, one)}})
 			}
 			if count {
 				c.r.Stats.Archived.Add(1)
@@ -1387,7 +1387,7 @@ func (c *conn) answerSimpleFromArchive(ctx context.Context, msg *wire.Message, d
 					return nil, cerr
 				}
 				return wire.NewMsg(msg.Header.RequestID, msg.Header.RequestID,
-					bson.D{{Key: "n", Value: countValue(n)}, {Key: "ok", Value: 1.0}})
+					bson.D{{Key: "n", Value: countValue(n, bson.TypeInt32)}, {Key: "ok", Value: 1.0}})
 			}
 		}
 	}

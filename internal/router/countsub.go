@@ -74,52 +74,53 @@ func (c *conn) tombstoneIndexReady(ctx context.Context, db, coll string) bool {
 
 // countDocumentsShape reads the pipeline drivers send for countDocuments:
 // an optional {$match: F} and then {$group: {_id: <constant>, <name>: {$sum: 1}}}.
-// It returns F (empty when there is no $match), the group's _id and the name
-// of the count field.
-func countDocumentsShape(cmd bson.Raw) (filter bson.Raw, groupID bson.RawValue, field string, ok bool) {
+// It returns F (empty when there is no $match), the group's _id, the name of
+// the count field, and the type of the 1 it sums, which is the type mongod
+// gives the total. See countValue.
+func countDocumentsShape(cmd bson.Raw) (filter bson.Raw, groupID bson.RawValue, field string, one bson.Type, ok bool) {
 	pv, err := cmd.LookupErr("pipeline")
 	if err != nil {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	arr, isArr := pv.ArrayOK()
 	if !isArr {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	stages, err := arr.Values()
 	if err != nil || len(stages) == 0 || len(stages) > 2 {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	if len(stages) == 2 {
 		m, isDoc := stages[0].DocumentOK()
 		if !isDoc {
-			return nil, bson.RawValue{}, "", false
+			return nil, bson.RawValue{}, "", 0, false
 		}
 		elems, eerr := m.Elements()
 		if eerr != nil || len(elems) != 1 || elems[0].Key() != "$match" {
-			return nil, bson.RawValue{}, "", false
+			return nil, bson.RawValue{}, "", 0, false
 		}
 		f, isDoc := elems[0].Value().DocumentOK()
 		if !isDoc {
-			return nil, bson.RawValue{}, "", false
+			return nil, bson.RawValue{}, "", 0, false
 		}
 		filter = f
 		stages = stages[1:]
 	}
 	g, isDoc := stages[0].DocumentOK()
 	if !isDoc {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	gelems, err := g.Elements()
 	if err != nil || len(gelems) != 1 || gelems[0].Key() != "$group" {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	spec, isDoc := gelems[0].Value().DocumentOK()
 	if !isDoc {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	selems, err := spec.Elements()
 	if err != nil || len(selems) != 2 {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
 	for _, e := range selems {
 		switch {
@@ -127,34 +128,34 @@ func countDocumentsShape(cmd bson.Raw) (filter bson.Raw, groupID bson.RawValue, 
 			// A constant, so every document lands in one group. A string
 			// starting with $ is a field path and groups by value.
 			if s, isStr := e.Value().StringValueOK(); isStr && len(s) > 0 && s[0] == '$' {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
 			if _, isDoc := e.Value().DocumentOK(); isDoc {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
 			if _, isArr := e.Value().ArrayOK(); isArr {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
 			groupID = e.Value()
 		default:
 			acc, isDoc := e.Value().DocumentOK()
 			if !isDoc {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
 			ae, aerr := acc.Elements()
 			if aerr != nil || len(ae) != 1 || ae[0].Key() != "$sum" {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
 			if n, isNum := ae[0].Value().AsInt64OK(); !isNum || n != 1 {
-				return nil, bson.RawValue{}, "", false
+				return nil, bson.RawValue{}, "", 0, false
 			}
-			field = e.Key()
+			field, one = e.Key(), ae[0].Value().Type
 		}
 	}
 	if field == "" || groupID.Type == 0 {
-		return nil, bson.RawValue{}, "", false
+		return nil, bson.RawValue{}, "", 0, false
 	}
-	return filter, groupID, field, true
+	return filter, groupID, field, one, true
 }
 
 // subtractable reports whether nothing in the command changes which documents
@@ -221,8 +222,19 @@ func (c *conn) countBySubtraction(ctx context.Context, db, coll string, filter b
 	return all - gone, nil
 }
 
-// countValue is n as mongod's $sum of ones types it: an int while it fits.
-func countValue(n int64) any {
+// countValue is n as mongod's $sum of ones of type one types it: a sum of ints
+// is an int while it fits and a long after, a sum of longs a long, a sum of
+// doubles a double. The pipeline a driver's countDocuments sends sums the int
+// 1, but an application's own pipeline can sum 1.0, which is how a JSON
+// decoder in a typed language writes it, and was answered as an int while
+// mongod 8.0 answers a double.
+func countValue(n int64, one bson.Type) any {
+	switch one {
+	case bson.TypeDouble:
+		return float64(n)
+	case bson.TypeInt64:
+		return n
+	}
 	if n <= math.MaxInt32 {
 		return int32(n)
 	}
