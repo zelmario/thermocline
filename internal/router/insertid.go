@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -366,8 +367,25 @@ func mergeClashes(first, second []keyClash) []keyClash {
 // canonicalKeyValue.
 func idKey(v bson.RawValue) string {
 	c := canonicalKeyValue(v)
-	if rv, ok := c.(bson.RawValue); ok {
-		return string(rv.Type) + string(rv.Value)
+	switch x := c.(type) {
+	case bson.RawValue:
+		return string(x.Type) + string(x.Value)
+	// The numbers, encoded as bson.MarshalValue encodes them, without its
+	// reflection: a numeric _id is canonicalised on every point read and
+	// merge, and on the store benchmark idKey was 1.3% of the router's CPU,
+	// nearly all of it allocation in MarshalValue.
+	case int64:
+		var b [9]byte
+		b[0] = byte(bson.TypeInt64)
+		binary.LittleEndian.PutUint64(b[1:], uint64(x))
+		return string(b[:])
+	case bson.Decimal128:
+		var b [17]byte
+		b[0] = byte(bson.TypeDecimal128)
+		hi, lo := x.GetBytes()
+		binary.LittleEndian.PutUint64(b[1:], lo)
+		binary.LittleEndian.PutUint64(b[9:], hi)
+		return string(b[:])
 	}
 	t, b, err := bson.MarshalValue(c)
 	if err != nil {
