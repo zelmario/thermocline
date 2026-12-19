@@ -676,3 +676,41 @@ func (r *Router) fastTierClock(ctx context.Context) (bson.Timestamp, bool) {
 	t, i, ok := raw.Lookup("operationTime").TimestampOK()
 	return bson.Timestamp{T: t, I: i}, ok
 }
+
+// updatedIn is which of ids were updated in (from, until], by idKey, when the
+// tracker can say exactly: it has read through until, nothing in ns, its
+// database or the whole set may have touched everything since from, nothing
+// in ns was deleted since from, and none of ids was updated after until,
+// which would hide whether it was also updated inside. ok false otherwise.
+// See takeMergeSpec, which drops the archive's copy of each.
+func (t *touchTracker) updatedIn(ns string, from, until bson.Timestamp, ids []bson.RawValue) (updated map[string]bool, ok bool) {
+	if t == nil {
+		return nil, false
+	}
+	f, u := checkpoint.PackTS(from), checkpoint.PackTS(until)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.start == 0 || f < t.start || f < t.horizon || t.applied < u || (t.applied == u && !t.inclusive) {
+		return nil, false
+	}
+	db, _ := splitNS(ns)
+	if t.ns[ns] > f || t.db[db] > f || t.all > f || t.dels[ns] > f {
+		return nil, false
+	}
+	m := t.ids[ns]
+	for _, id := range ids {
+		k := idKey(id)
+		mk, had := m[k]
+		if !had || (mk.del <= f && mk.upd <= f) {
+			continue
+		}
+		if mk.del > f || mk.upd > u {
+			return nil, false
+		}
+		if updated == nil {
+			updated = map[string]bool{}
+		}
+		updated[k] = true
+	}
+	return updated, true
+}

@@ -184,3 +184,88 @@ func TestNoDeletePendingSeesADeleteReadWhileWaiting(t *testing.T) {
 		t.Fatalf("the check did not take the waited path (waited %d)", r.Stats.OplogChecksWaited.Load())
 	}
 }
+
+// updatedIn names the documents updated inside a window, and says nothing
+// when a delete, a command, an update past the window or a window the
+// tracker has not read through could hide one.
+func TestUpdatedIn(t *testing.T) {
+	val := func(v any) bson.RawValue {
+		typ, b, err := bson.MarshalValue(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bson.RawValue{Type: typ, Value: b}
+	}
+	ts := func(s uint32) bson.Timestamp { return bson.Timestamp{T: s, I: 1} }
+	at := func(s uint32) uint64 { return checkpoint.PackTS(ts(s)) }
+	ids := func(vs ...any) []bson.RawValue {
+		var out []bson.RawValue
+		for _, v := range vs {
+			out = append(out, val(v))
+		}
+		return out
+	}
+
+	tr := newTouchTracker()
+	tr.advance(at(10), false)
+	tr.touch("update", "shop", "orders", val(int64(1)), at(12))
+	tr.touch("update", "shop", "orders", val(int64(2)), at(18))
+	tr.advanceIn(at(20), true, 1)
+
+	got, ok := tr.updatedIn("shop.orders", ts(10), ts(15), ids(int64(1), int64(3)))
+	if !ok || len(got) != 1 || !got[idKey(val(int64(1)))] {
+		t.Fatalf("one update inside: got %v ok=%v", got, ok)
+	}
+	if got[idKey(val(int64(3)))] {
+		t.Fatal("an _id never touched was named")
+	}
+	if _, ok := tr.updatedIn("shop.orders", ts(10), ts(15), ids(int64(2))); ok {
+		t.Fatal("an update after the window hides whether there was one inside, and was answered")
+	}
+	if got, ok := tr.updatedIn("shop.orders", ts(10), ts(20), ids(int64(2))); !ok || len(got) != 1 {
+		t.Fatalf("the window reaching the update: got %v ok=%v", got, ok)
+	}
+	if _, ok := tr.updatedIn("shop.orders", ts(10), ts(25), ids(int64(1))); ok {
+		t.Fatal("a window past what the tracker has read was answered")
+	}
+	if _, ok := tr.updatedIn("shop.orders", ts(9), ts(15), ids(int64(1))); ok {
+		t.Fatal("a window starting before the tracker was answered")
+	}
+
+	tr.touch("delete", "shop", "orders", val(int64(7)), at(21))
+	tr.advanceIn(at(22), true, 1)
+	if _, ok := tr.updatedIn("shop.orders", ts(10), ts(22), ids(int64(1))); ok {
+		t.Fatal("a delete of another document in the window was ignored")
+	}
+	if _, ok := tr.updatedIn("shop.carts", ts(10), ts(22), ids(int64(1))); !ok {
+		t.Fatal("a delete in another namespace refused this one")
+	}
+	tr.touch("modify", "shop", "carts", bson.RawValue{}, at(23))
+	tr.advanceIn(at(24), true, 1)
+	if _, ok := tr.updatedIn("shop.carts", ts(22), ts(24), ids(int64(1))); ok {
+		t.Fatal("a command on the namespace was ignored")
+	}
+}
+
+// sortsBefore and the shortage rule of dropUpdated: with the archive's limit
+// returned, the merge has to fill the limit ahead of the archive's last.
+func TestSortsBefore(t *testing.T) {
+	doc := func(id, at int64) bson.Raw {
+		b, _ := bson.Marshal(bson.D{{Key: "_id", Value: id}, {Key: "at", Value: at}})
+		return b
+	}
+	desc := mergePlan{limit: 2, sort: []mergeSortKey{{field: "at", desc: true}}}
+	if b, ok := sortsBefore(doc(1, 9), doc(2, 5), desc); !ok || !b {
+		t.Error("9 sorts before 5 descending")
+	}
+	if b, ok := sortsBefore(doc(1, 5), doc(2, 5), desc); !ok || b {
+		t.Error("a tie is not strictly before")
+	}
+	asc := mergePlan{limit: 2, sort: []mergeSortKey{{field: "at"}}}
+	if b, ok := sortsBefore(doc(1, 9), doc(2, 5), asc); !ok || b {
+		t.Error("9 does not sort before 5 ascending")
+	}
+	if _, ok := sortsBefore(doc(1, 9), bson.Raw(func() []byte { b, _ := bson.Marshal(bson.D{{Key: "_id", Value: 2}, {Key: "at", Value: "x"}}); return b }()), asc); ok {
+		t.Error("values of two brackets compared")
+	}
+}

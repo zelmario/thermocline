@@ -316,12 +316,12 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 	// everything mirrored up to it is in what the archive returns.
 	// The archive's half asked as the command arrived, when it was. See
 	// mergespec.go.
-	if archived, taken, refused, why := c.takeMergeSpec(ctx, ns, msg); taken {
+	if archived, guard, taken, refused, why := c.takeMergeSpec(ctx, ns, msg, fast, partial, plan); taken {
 		if refused {
 			return no(why)
 		}
 		db, _ := splitNS(ns)
-		return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, t0)
+		return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, guard, t0)
 	}
 
 	got := c.r.recentPosition(ctx)
@@ -382,7 +382,7 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 		}
 	}
 
-	return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, t0)
+	return c.finishMerge(ctx, ns, db, msg, reply, rdoc, plan, fast, partial, fastID, archived, mergeGuard{}, t0)
 }
 
 // finishMerge merges the two halves of a merged read and builds its reply.
@@ -395,7 +395,7 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 // cost the fast tier's primary 110 disk reads a second at 64 plgm workers,
 // the copied-up documents of a week a year back lying all over its disk.
 func (c *conn) finishMerge(ctx context.Context, ns, db string, msg, reply *wire.Message, rdoc bson.Raw,
-	plan mergePlan, fast []bson.Raw, partial bool, fastID int64, archived []bson.Raw, t0 time.Time) (*wire.Message, bool) {
+	plan mergePlan, fast []bson.Raw, partial bool, fastID int64, archived []bson.Raw, guard mergeGuard, t0 time.Time) (*wire.Message, bool) {
 	no := func(why string) (*wire.Message, bool) {
 		c.log.Debug("not merging this read", "ns", ns, "why", why)
 		return nil, false
@@ -414,8 +414,36 @@ func (c *conn) finishMerge(ctx context.Context, ns, db string, msg, reply *wire.
 			return no("the fast tier's top N could not be read in one batch")
 		}
 		c.r.Stats.MergeFastRereads.Add(1)
+		// A document left out of the oplog check because the first read
+		// held it has to be in this one too, or the archive's copy of it,
+		// which nothing checked, would be merged in its place.
+		if len(guard.held) > 0 {
+			again := make(map[string]bool, len(all))
+			for _, d := range all {
+				if id, err := d.LookupErr("_id"); err == nil {
+					again[mergeKey(id)] = true
+				}
+			}
+			for k := range guard.held {
+				if !again[k] {
+					return no("a document the fast tier answered with has left its answer")
+				}
+			}
+		}
 		if merged, ok = mergeSorted(all, archived, plan); !ok {
 			return no("the sort values are not of one bracket")
+		}
+	}
+	// Copies were dropped from an archive answer that filled its limit:
+	// what it did not return may belong unless the merge ends before it.
+	if guard.last != nil {
+		if len(merged) < plan.limit {
+			return no("the archive's answer, less the copies the fast tier updated, is short")
+		}
+		if len(plan.sort) > 0 {
+			if before, ok := sortsBefore(merged[len(merged)-1].(bson.Raw), guard.last, plan); !ok || !before {
+				return no("the archive's answer, less the copies the fast tier updated, may be short")
+			}
 		}
 	}
 	if fastID != 0 {
@@ -570,6 +598,10 @@ func rawBatch(v bson.RawValue) ([]bson.Raw, bool) {
 	return out, true
 }
 
+// mergeKey is the key mergeSorted takes a document's _id by: its type and
+// bytes, so a document is the same one in both halves only byte for byte.
+func mergeKey(id bson.RawValue) string { return string(rune(id.Type)) + string(id.Value) }
+
 // mergeSorted merges the two answers the way MongoDB would have sorted their
 // union: the fast tier's copy of a document wins, each sort key must hold a
 // value of one type bracket across every document, and the first limit are
@@ -582,7 +614,7 @@ func mergeSorted(fast, archived []bson.Raw, plan mergePlan) (bson.A, bool) {
 		if err != nil {
 			return false
 		}
-		k := string(rune(id.Type)) + string(id.Value)
+		k := mergeKey(id)
 		if !seen[k] {
 			seen[k] = true
 			docs = append(docs, d)

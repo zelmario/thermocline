@@ -371,6 +371,14 @@ type Stats struct {
 	// MergeFastRereads counts merged reads whose fast tier half was asked
 	// again in one batch, the client's first batch holding only part of it.
 	MergeFastRereads atomic.Int64
+	// MergeIDsUnchecked counts documents the archive returned to a merged
+	// read asked ahead that the oplog was not asked about, because the merge
+	// takes the fast tier's copy or drops them. See takeMergeSpec.
+	MergeIDsUnchecked atomic.Int64
+	// MergeArchivedDropped counts archived copies a merged read asked ahead
+	// left out because the fast tier updated the document in the window. See
+	// dropUpdated.
+	MergeArchivedDropped atomic.Int64
 	// SupersededCursors counts fast tier cursors closed because the archive's
 	// answer replaced the one they belonged to. See superseded.go.
 	SupersededCursors atomic.Int64
