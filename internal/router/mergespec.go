@@ -96,6 +96,7 @@ func (c *conn) startMergeSpec(ctx context.Context, cmd bson.Raw, db, ns string, 
 	if _, viaView, tiered := c.r.tieredBase(ctx, ns); !tiered || viaView || c.r.isViewNS(ctx, ns, viaView, tiered) {
 		return
 	}
+	c.noteWide(cmd, ns, plan)
 	worth := c.r.mergeScore(ns).Load() > 0
 	c.r.noteMerge(ns, -1)
 	if !worth || c.r.notSupersetCached(ns) != 0 {

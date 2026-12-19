@@ -126,7 +126,7 @@ func (r *Router) notePointRead(ns string, missed bool) {
 // answered it, when the namespace's recent point reads say it will be needed.
 // It leaves c.spec set for pointReadInParallel to take, or nil.
 func (c *conn) startPointSpec(ctx context.Context, msg *wire.Message, db string) {
-	c.spec, c.mspec = nil, nil
+	c.spec, c.mspec, c.wide = nil, nil, nil
 	if msg.Header.OpCode != wire.OpMsg || !c.maySpeculate() {
 		return
 	}

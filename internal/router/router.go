@@ -373,6 +373,11 @@ type Stats struct {
 	// MergeFastRereads counts merged reads whose fast tier half was asked
 	// again in one batch, the client's first batch holding only part of it.
 	MergeFastRereads atomic.Int64
+	// WideBatches counts finds the fast tier was asked for their whole limit
+	// in one batch, and NarrowedBatches those of them handed to the client
+	// cut to the first batch it asked for. See widebatch.go.
+	WideBatches     atomic.Int64
+	NarrowedBatches atomic.Int64
 	// MergeIDsUnchecked counts documents the archive returned to a merged
 	// read asked ahead that the oplog was not asked about, because the merge
 	// takes the fast tier's copy or drops them. See takeMergeSpec.
@@ -1193,6 +1198,9 @@ type conn struct {
 	// mspec is the same for the archive's half of a merged read. See
 	// mergespec.go.
 	mspec *mergeSpec
+	// wide is this request's find when it went to the fast tier asking for
+	// its whole limit in one batch. See widebatch.go.
+	wide *wideRead
 	// cmdStarted is when the command in flight arrived, for the stage timings
 	// of a read whose parts are spread over several functions.
 	cmdStarted time.Time
@@ -1545,7 +1553,7 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 	// otherwise be consumed by whatever command came next, against ids from a
 	// statement that has already finished.
 	c.txnKeys = txnKeyCheck{}
-	c.spec, c.mspec = nil, nil
+	c.spec, c.mspec, c.wide = nil, nil, nil
 	c.rename = nil
 	c.indexDrop = nil
 	c.sendInstead, c.csTail = nil, nil
@@ -2004,6 +2012,14 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 		msg, c.sendInstead = c.sendInstead, nil
 	}
 
+	// A find whose first batch is smaller than its limit is asked for the
+	// whole limit, and only for the exchange with the fast tier: everything
+	// after it reads the client's own command. See widebatch.go.
+	clientMsg := msg
+	if w, ok := c.widenBatch(msg); ok {
+		msg = w
+	}
+
 	// A read that asked for a secondary goes to one, when there is one to use
 	// and nothing about the command ties it to the primary. Everything else
 	// travels on this client's own primary connection exactly as before.
@@ -2096,6 +2112,11 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 			reply = c.afterFailoverReply(ctx, msg, name, reply)
 		}
 	}
+	msg = clientMsg
+	if c.wide != nil {
+		c.wide.reply = reply
+	}
+
 	// Every reply from the fast tier says what time the cluster thinks it is,
 	// so this costs a lookup on a document already in hand. A read that later
 	// falls through to the archive waits for mirroring to reach that instant.

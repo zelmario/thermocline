@@ -489,6 +489,7 @@ func replyAddressedTo(stored []byte, requestID int32) (*wire.Message, error) {
 // is the read a cache is most worth having for: those return early from the
 // guards. One funnel, and nothing can be added later that quietly skips it.
 func (c *conn) send(out *wire.Message) error {
+	out = c.narrowBatch(out)
 	c.cacheStore(out)
 	c.liveAfterReply(out)
 	c.noteIssued(out)

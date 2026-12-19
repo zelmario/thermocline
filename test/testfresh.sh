@@ -343,18 +343,20 @@ UQ() { R "const c = db.getSiblingDB(process.env.TC_DB).$NS;
   const ids = got.map(d => d._id), uniq = new Set(ids);
   const bad = got.filter(d => d.grp !== 'u' || d.n !== d._id || !((d._id >= 700 && d._id < 730) || (d._id >= 740 && d._id < 745))).length;
   print(got.length + ' bad=' + bad + ' dup=' + (ids.length - uniq.size));"; }
-M0=$(mergedCount); RR0=$(snapCtr merge_fast_rereads)
+M0=$(mergedCount); RR0=$(( $(snapCtr merge_fast_rereads) + $(snapCtr wide_batches) ))
 chk "limit 8 in batches of 3: eight current matches" "8 bad=0 dup=0" "$(UQ 8 3)"
 WHYU=$(grep 'not merging this read' $LOGDIR/fresh_r.log 2>/dev/null | grep "ns=$TC_DB.$NS" | tail -1 | grep -o 'why=.*' | cut -c1-200)
 WHYW=$(grep 'oplog window could not be checked' $LOGDIR/fresh_r.log 2>/dev/null | tail -1 | grep -o 'why=.*' | cut -c1-260)
 [ -n "$WHYW" ] && WHYU="$WHYU | window: $WHYW"
 chk "  and it was a merge, not the wait"           "true" \
     "$([ $(( $(mergedCount) - ${M0:-0} )) -ge 1 ] && echo true || echo "false (${M0:-?} -> $(mergedCount)) ${WHYU:-no reason logged}")"
-# More than the group holds: the answer is every match, so the fast tier's
-# part beyond its first batch is read again.
+# More than the group holds: the answer is every match. The router asks the
+# fast tier for the whole limit up front (widebatch.go), or reads its part
+# beyond the first batch again; either way the fast tier's half comes in one
+# batch.
 chk "limit 50 in batches of 3: all thirty-five"     "35 bad=0 dup=0" "$(UQ 50 3)"
-chk "  the fast tier's half read again in one batch" "true" \
-    "$([ $(( $(snapCtr merge_fast_rereads) - ${RR0:-0} )) -ge 1 ] && echo true || echo false)"
+chk "  the fast tier's half read in one batch" "true" \
+    "$([ $(( $(snapCtr merge_fast_rereads) + $(snapCtr wide_batches) - ${RR0:-0} )) -ge 1 ] && echo true || echo false)"
 # An archived order changed through the router reads back changed, never as
 # the archive's copy beside the fast tier's.
 GOTU=$(R "const c = db.getSiblingDB(process.env.TC_DB).$NS; c.updateOne({_id:705},{\$set:{n:905}});

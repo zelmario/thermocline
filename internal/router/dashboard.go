@@ -210,6 +210,8 @@ func (r *Router) SnapshotAll() Snapshot {
 			"merged_reads":                r.Stats.MergedReads.Load(),
 			"merge_fallbacks":             r.Stats.MergeFallbacks.Load(),
 			"merge_fast_rereads":          r.Stats.MergeFastRereads.Load(),
+			"wide_batches":                r.Stats.WideBatches.Load(),
+			"narrowed_batches":            r.Stats.NarrowedBatches.Load(),
 			"merge_ids_unchecked":         r.Stats.MergeIDsUnchecked.Load(),
 			"merge_archived_dropped":      r.Stats.MergeArchivedDropped.Load(),
 			"superseded_cursors":          r.Stats.SupersededCursors.Load(),
