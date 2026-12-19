@@ -877,6 +877,26 @@ chk "and the archive's indexes, once built"        "_id_,n_1" \
 H "db.getSiblingDB(process.env.TC_DB).$CAT2.drop()" >/dev/null
 C "db.getSiblingDB(process.env.TC_DB).$CAT2.drop()" >/dev/null
 
+# The repair was made before anybody was asked, so a client that had not
+# authenticated could name any collection in a managed database and have the
+# router create it on the fast tier, and each new name cost a listing of the
+# archive and an entry kept for ever. It is made only for a client the fast
+# tier lets read the collection.
+# The same collection as above: a name feeder.namespaces does not list is
+# never repaired for anybody, and the check below would then prove nothing.
+CAT3=$CAT2
+H "db.getSiblingDB(process.env.TC_DB).$CAT3.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$CAT3.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$CAT3.insertMany([{_id:1},{_id:2}])" >/dev/null
+chk "a client with no login is refused getIndexes" "ERROR" \
+    "$(mongosh --port $PORT --quiet --eval "try{db.getSiblingDB(process.env.TC_DB).$CAT3.getIndexes();print('OK')}catch(e){print('ERROR')}" 2>&1 | tail -1)"
+chk "and the fast tier was not given the collection" "false" \
+    "$(H "print(db.getSiblingDB(process.env.TC_DB).getCollectionNames().indexOf('$CAT3') >= 0)")"
+chk "while a client that may read it gets it"      "_id_" \
+    "$(R "try{print(db.getSiblingDB(process.env.TC_DB).$CAT3.getIndexes().map(function (i) { return i.name })[0])}catch(e){print('ERROR '+e.message.substring(0,40))}")"
+H "db.getSiblingDB(process.env.TC_DB).$CAT3.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$CAT3.drop()" >/dev/null
+
 echo "== and a database the fast tier has no trace of =="
 # The same gap one level up, and it reads worse. A database whose tiered
 # collections are all in the archive is not in listDatabases at all, so it does

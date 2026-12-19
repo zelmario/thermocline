@@ -326,6 +326,18 @@ func (ix *Indexer) EnsureCollection(ctx context.Context, ns string) bool {
 	return true
 }
 
+// HasCollection reports whether EnsureCollection has nothing left to do for
+// ns: it created it, or its indexes were built there.
+func (ix *Indexer) HasCollection(ns string) bool {
+	if ix == nil {
+		return true
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	st := ix.state[ns]
+	return st.done || st.created
+}
+
 // Forget clears the record that a namespace is done, so the next Ensure builds
 // it again, and lets that happen at once.
 //

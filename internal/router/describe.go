@@ -99,6 +99,14 @@ var describedStages = map[string]bool{
 // touches namespaces the config manages, which are the ones this router creates
 // on the fast tier at startup regardless, so no client can ask it into making
 // something the operator did not configure.
+//
+// Only for a client the fast tier lets read the collection. It ran before any
+// question was asked, so a client that had not authenticated could name any
+// collection in a managed database, and each new name cost a listing on the
+// archive and an entry in the indexer kept for ever. The probe is a bounded
+// find on the client's own connection, paid once per namespace until the
+// fast tier has it. A client allowed listIndexes but not find is told the
+// collection does not exist, which is what it was told before this repair.
 func (c *conn) ensureDescribable(ctx context.Context, msg *wire.Message, name, db string) {
 	cmd, err := msg.CommandDoc()
 	if err != nil {
@@ -109,8 +117,13 @@ func (c *conn) ensureDescribable(ctx context.Context, msg *wire.Message, name, d
 		return
 	}
 	ns := db + "." + coll
-	if !c.r.cfg.Manages(ns) {
+	if !c.r.cfg.Manages(ns) || c.r.indexer.HasCollection(ns) {
 		return
+	}
+	if !c.r.cfg.TerminateAuth {
+		if rdoc, got := c.probeRead(db, coll); !got || !replyOK(rdoc) {
+			return
+		}
 	}
 	// The same call the write paths make before an insert that would create the
 	// collection bare, and it builds the archive's indexes on it afterwards, off
