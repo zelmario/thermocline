@@ -152,7 +152,9 @@ echo "== the logrotate file, parsed rather than read =="
 # names the account they run as, so the file is wrong until that account exists.
 # logrotate -d parses and does nothing, which is what makes it safe to run here.
 docker cp packaging/logrotate/cline "$NODE":/root/clinelogrotate >/dev/null
-N "chown root:root /root/clinelogrotate" >/dev/null
+# The mode install.sh gives it: a checkout made under umask 002 is 0664, and
+# logrotate ignores a file group or others can write.
+N "chown root:root /root/clinelogrotate && chmod 0644 /root/clinelogrotate" >/dev/null
 LR=$(N "logrotate -d /root/clinelogrotate 2>&1 | grep -c '^error:'" | tr -d '\n')
 chk "the logrotate file parses clean"             "0" "$LR"
 
