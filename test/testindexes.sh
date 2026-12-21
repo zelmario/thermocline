@@ -1211,6 +1211,65 @@ stopDaemons
 H "db.getSiblingDB(process.env.TC_DB).$IXNS.drop(); db.getSiblingDB(process.env.TC_DB).tidxsayuntiered.drop()" >/dev/null
 C "db.getSiblingDB(process.env.TC_DB).$IXNS.drop()" >/dev/null
 
+echo "== an index declared before the archive held its collection =="
+# The router records every index the application declares, on the archive, so
+# a fast tier rebuilt from the archive gets them back, and each record names
+# the archive's collection so a later collection of the same name does not.
+# A collection created through the router is on the fast tier first, and its
+# indexes are recorded before the archive has a collection to name. Those
+# records were taken as belonging to whatever collection of that name came
+# later: on the Docker test box a suite's collection, dropped straight on both
+# tiers and seeded again on the archive, got back an index a previous run had
+# declared. So a record is stamped once the archive holds its collection, and
+# one never stamped is not put on a collection the archive holds.
+SNS=tidxstamp
+IDXROW="const r = db.getSiblingDB('$META').indexdefs.findOne({'_id.ns': process.env.TC_DB + '.$SNS', '_id.name': 'code_u'});
+        print(r === null ? 'none' : (r.archiveUUID ? 'stamped' : 'unstamped'))"
+stopDaemons
+H "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+# The records a previous run left are kept, on purpose: one stamped with that
+# run's collection must lose its stamp when the index is declared again on a
+# collection the archive does not hold, and that is the first check below.
+startRouter
+R "db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:1,code:1});
+   db.getSiblingDB(process.env.TC_DB).$SNS.createIndex({code:1},{name:'code_u',unique:true})" >/dev/null
+sleep 2
+chk "an index declared with no archive collection is recorded unstamped" "unstamped" "$(C "$IDXROW")"
+# The collection goes, out of band on both tiers, and another of the same name
+# arrives on the archive, holding the same code twice, which the old unique
+# index would have refused.
+stopDaemons
+H "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$SNS.insertMany([{_id:9,code:7},{_id:10,code:8}])" >/dev/null
+startRouter
+chk "a write to the new collection is accepted"        "true" \
+    "$(R "try { db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:11,code:7}); print(true) } catch (e) { print(e.codeName || e.message) }")"
+chk "and the old unique index was not put on it"       "false" \
+    "$(H "print(db.getSiblingDB(process.env.TC_DB).$SNS.getIndexes().some(i=>i.name==='code_u'))")"
+chk "and the record that could not be placed is gone"  "none" "$(C "$IDXROW")"
+# The other half: a record made before its collection reached the archive is
+# stamped once it has, within the minute the router checks on, so a rebuild
+# from the archive still puts it back.
+stopDaemons
+H "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+startRouter
+R "db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:1,code:1});
+   db.getSiblingDB(process.env.TC_DB).$SNS.createIndex({code:1},{name:'code_u',unique:true})" >/dev/null
+sleep 2
+chk "recorded unstamped again"                         "unstamped" "$(C "$IDXROW")"
+C "db.getSiblingDB(process.env.TC_DB).$SNS.insertOne({_id:1,code:1})" >/dev/null
+STAMPED=unstamped
+for _ in $(seq 1 45); do
+  STAMPED=$(C "$IDXROW"); [ "$STAMPED" = stamped ] && break
+  sleep 2
+done
+chk "and stamped once the archive holds the collection" "stamped" "$STAMPED"
+stopDaemons
+H "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+C "db.getSiblingDB(process.env.TC_DB).$SNS.drop()" >/dev/null
+
 stopDaemons
 fi
 echo

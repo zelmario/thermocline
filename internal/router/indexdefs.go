@@ -124,7 +124,7 @@ func (r *Router) recordIndexDefs(ctx context.Context, ns string, authoritative b
 	// Which collection on the archive these definitions belong to. A row
 	// written before the archive held the collection carries none, and the
 	// next record fills it in.
-	uuid, _ := r.archiveCollectionUUID(ctx, ns)
+	uuid, uerr := r.archiveCollectionUUID(ctx, ns)
 	names := make([]string, 0, len(idxs))
 	for _, idx := range idxs {
 		names = append(names, idx.name)
@@ -133,16 +133,22 @@ func (r *Router) recordIndexDefs(ctx context.Context, ns string, authoritative b
 			{Key: "name", Value: idx.name},
 			{Key: "spec", Value: idx.spec},
 		}
-		if uuid != nil {
+		update := bson.D{{Key: "$currentDate", Value: bson.D{{Key: "at", Value: true}}}}
+		switch {
+		case uuid != nil:
 			set = append(set, bson.E{Key: "archiveUUID", Value: bson.Binary{Subtype: 4, Data: uuid}})
+		case uerr == nil:
+			// The archive holds no collection of this name now, so a uuid
+			// left from an earlier one would place this index on a
+			// collection it was never declared on. Measured: a collection
+			// dropped and created again on the fast tier alone kept its
+			// predecessor's stamp through every record after.
+			update = append(update, bson.E{Key: "$unset", Value: bson.D{{Key: "archiveUUID", Value: ""}}})
 		}
+		update = append(update, bson.E{Key: "$set", Value: set})
 		_, err := r.indexDefs().UpdateOne(ctx,
 			bson.D{{Key: "_id", Value: bson.D{{Key: "ns", Value: ns}, {Key: "name", Value: idx.name}}}},
-			bson.D{
-				{Key: "$set", Value: set},
-				{Key: "$currentDate", Value: bson.D{{Key: "at", Value: true}}},
-			},
-			options.UpdateOne().SetUpsert(true))
+			update, options.UpdateOne().SetUpsert(true))
 		if err != nil {
 			r.log.Warn("could not record an index the application declared",
 				"ns", ns, "index", idx.name, "err", err,
@@ -208,6 +214,52 @@ func (r *Router) recordAllIndexDefs(ctx context.Context) {
 	}
 }
 
+// stampIndexDefsEvery runs stampIndexDefs every period until ctx ends.
+func (r *Router) stampIndexDefsEvery(ctx context.Context, period time.Duration) {
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.stampIndexDefs(ctx)
+		}
+	}
+}
+
+// stampIndexDefs gives the archive's collection uuid to the rows recorded
+// before the archive held their collection, once it does. A collection
+// created through this router is on the fast tier first, and its indexes are
+// recorded then; the feeder creates it on the archive moments later. Until a
+// row is stamped, restoreIndexDefs cannot tell its collection from a later
+// one of the same name, and it forgets a row it cannot place.
+func (r *Router) stampIndexDefs(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, indexDefsBudget)
+	defer cancel()
+	nss, err := r.indexDefs().Distinct(ctx, "ns", bson.D{{Key: "archiveUUID", Value: bson.D{{Key: "$exists", Value: false}}}}).Raw()
+	if err != nil {
+		return
+	}
+	vals, err := nss.Values()
+	if err != nil {
+		return
+	}
+	for _, v := range vals {
+		ns, ok := v.StringValueOK()
+		if !ok || ctx.Err() != nil {
+			continue
+		}
+		if uuid, err := r.archiveCollectionUUID(ctx, ns); err != nil || uuid == nil {
+			continue
+		}
+		// What the fast tier declares now, stamped with the archive's
+		// collection. A row for an index the fast tier no longer has stays
+		// unstamped, and is forgotten if it is ever asked to restore.
+		r.recordIndexDefs(ctx, ns, false)
+	}
+}
+
 // restoreIndexDefs builds on the fast tier the indexes the application declared
 // for one namespace and the fast tier no longer has, when the fast tier looks
 // rebuilt.
@@ -246,12 +298,36 @@ func (r *Router) restoreIndexDefs(ctx context.Context, ns string) {
 	}
 	var live []declaredIndex
 	var stale []string
+	//
+	// A row recorded while the archive held no collection of this name carries
+	// no uuid, and stampIndexDefs gives it one within a minute of the
+	// collection reaching the archive. So one still without a uuid, beside a
+	// collection the archive holds now, belongs to a collection that never
+	// got there: measured on the Docker test box, a suite's collection
+	// dropped straight on both tiers and seeded again on the archive got back
+	// an index a previous run had declared, and the application's own
+	// createIndex for it then built nothing and sent no event.
+	var unstamped []string
 	for _, idx := range recorded {
-		if idx.archiveUUID != nil && !bytes.Equal(idx.archiveUUID, current) {
+		switch {
+		case idx.archiveUUID == nil && current != nil:
+			unstamped = append(unstamped, idx.name)
+		case idx.archiveUUID != nil && !bytes.Equal(idx.archiveUUID, current):
 			stale = append(stale, idx.name)
-			continue
+		default:
+			live = append(live, idx)
 		}
-		live = append(live, idx)
+	}
+	if len(unstamped) > 0 {
+		if _, err := r.indexDefs().DeleteMany(ctx, bson.D{
+			{Key: "ns", Value: ns},
+			{Key: "name", Value: bson.D{{Key: "$in", Value: unstamped}}},
+			{Key: "archiveUUID", Value: bson.D{{Key: "$exists", Value: false}}},
+		}); err == nil {
+			r.log.Info("forgot index definitions recorded before the archive held this collection",
+				"ns", ns, "indexes", unstamped,
+				"why", "the collection the archive holds now is not the one they were declared on, or it would have been stamped")
+		}
 	}
 	if len(stale) > 0 {
 		if _, err := r.indexDefs().DeleteMany(ctx, bson.D{

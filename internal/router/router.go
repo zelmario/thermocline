@@ -804,6 +804,8 @@ func (r *Router) Listen(ctx context.Context) error {
 	})
 	r.goSafely("reaping abandoned cursors", func() { r.reapCursors(ctx) })
 	r.goSafely("reading both tiers' versions again", func() { r.watchTierVersions(ctx) })
+	r.goSafely("stamping index definitions recorded before the archive held their collection",
+		func() { r.stampIndexDefsEvery(ctx, time.Minute) })
 	// Whether anything has ever claimed the keys the fast tier's unique indexes
 	// constrain. On an adoption nothing has, and the constraint is then not
 	// enforced against the archive at all: see warnAboutUnclaimedUniqueKeys.

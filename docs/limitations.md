@@ -168,6 +168,17 @@ Part of [Thermocline](../README.md).
   rule: a collection recreated on both tiers got back a unique index an earlier
   one had, and an insert it should have accepted was refused.
 
+  An index declared before the archive holds its collection, which is every
+  index on a collection created through the proxy until the feeder mirrors it,
+  is recorded with no UUID. A proxy stamps those rows within a minute of the
+  collection reaching the archive. A row still unstamped beside a collection
+  the archive holds is forgotten rather than put back, because nothing says it
+  was declared on that collection. Measured on the Docker test box before
+  this: a suite's collection, dropped straight on both tiers and seeded again
+  on the archive, got back an index a previous run had declared. So a fast tier
+  lost within a minute of a collection's creation comes back without that
+  collection's indexes. Keep `cline indexes --commands` output for that case.
+
   A proxy puts the indexes back only when the fast tier holds none of them.
   One that holds some and lacks others is reported at start, as "the fast tier
   lacks indexes the application declared", and left alone.
