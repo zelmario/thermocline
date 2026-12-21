@@ -286,7 +286,7 @@ func (c *conn) mergedFind(ctx context.Context, ns string, msg, reply *wire.Messa
 		return no("not a find with a limit this can merge: " + strings.Join(keys, " "))
 	}
 	// A read that got here needed the archive. See mergeScore.
-	c.r.noteMerge(ns, 2)
+	c.r.noteMerge(mergeShapeOf(ns, cmd), 2)
 	// Strings compare by collation, and the merge compares bytes.
 	if _, has := c.r.defaultCollation(ctx, ns); has {
 		return no("the collection has a default collation")

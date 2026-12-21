@@ -166,6 +166,8 @@ type Router struct {
 	// mergeSpecScores is the same for sorted reads that end up merged. See
 	// mergeScore.
 	mergeSpecScores sync.Map
+	// mergeShapes counts the shapes in mergeSpecScores. See maxMergeShapes.
+	mergeShapes atomic.Int64
 
 	wmCache  watermarkCache
 	idxCache indexCache

@@ -971,8 +971,10 @@ C "db.getSiblingDB(process.env.TC_DB).$SNS.insertMany(Array.from({length:30},(_,
 cline watermark --config $STRICTCFG --ns $DB.$SNS --complete-from 2030-01-01T00:00:00Z >/dev/null 2>&1
 sleep 7
 snapCtr() { curl -s http://127.0.0.1:$PDASH/api/snapshot | grep -o "\"$1\"[: ]*[0-9]*" | grep -o '[0-9]*$'; }
-SQ="print(db.getSiblingDB(process.env.TC_DB).$SNS.find({}).sort({n:-1}).limit(8).toArray().map(d=>d._id).join(','))"
-# Two merged reads make the namespace one whose reads are asked ahead.
+# Two merged reads make this shape one whose reads are asked ahead. The same
+# shape as the held read below, a $where: the score is kept per shape, and a
+# $where's code is a value, so it is the same shape whatever the code says.
+SQ="print(db.getSiblingDB(process.env.TC_DB).$SNS.find({\$where:'return true'}).sort({n:-1}).limit(8).toArray().map(d=>d._id).join(','))"
 R "$SQ" >/dev/null; R "$SQ" >/dev/null
 waitCaughtUp
 kill -STOP $FP
