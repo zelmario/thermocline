@@ -118,6 +118,24 @@ share one cluster time. The cache never answers with part of such a group
 applied: a namespace the open group has reached is sent to mongod until the
 group closes.
 
+## Reads that must see the latest data
+
+`max_staleness` is one bound for the whole proxy. It does not know which of
+your queries can live with a second of delay and which cannot. A read that must
+always see the latest data says so the way MongoDB already asks it to, and the
+cache then leaves it to mongod:
+
+- A read inside a transaction.
+- A read with a `readConcern` other than a plain `local`, `majority` or
+  `available` level: `linearizable`, `snapshot`, or any `afterClusterTime`.
+- A read in a causally consistent session, `causalConsistency: true` in every
+  driver, once the session has seen an operation. The driver then sends
+  `afterClusterTime` with each read, which the cache does not answer. The first
+  read of a new session carries none, so it can still come from the cache.
+
+Those reads go to mongod, which answers with the current data. Every other
+read the cache can answer is bounded by `max_staleness`.
+
 ## Who may read what
 
 With authentication proxied, mongod decides who may read what, and an answer
