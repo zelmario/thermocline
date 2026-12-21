@@ -572,6 +572,16 @@ func (ix *Indexer) createIndexes(ctx context.Context, db, coll string, specs []b
 	return err
 }
 
+// Create builds index specifications on the fast tier the way the archive's own
+// are built: with a majority commit quorum, and bracketed as this system's own
+// catalog change so a client watching with showExpandedEvents is not told about
+// it. For the router putting back the indexes the application declared, which
+// are recorded rather than read off the archive. See router/indexdefs.go.
+func (ix *Indexer) Create(ctx context.Context, ns string, specs []bson.D) error {
+	db, coll := splitNS(ns)
+	return ix.createIndexes(ctx, db, coll, specs)
+}
+
 // rejectsCommitQuorum reports a server refusing the option rather than the
 // index. Matched on the message because the codes differ by version and
 // topology, and the fallback is harmless when it is wrong.

@@ -30,8 +30,8 @@ DB=${DB:-shopR}
 ORDERS=${ORDERS:-2000}
 ROUNDS=${ROUNDS:-40}
 TICKETS=${TICKETS:-200}
-HOT='mongodb://dba:secret@172.24.0.5:27017,172.24.0.6:27017,172.24.0.7:27017/?replicaSet=rsHot&authSource=admin'
-COLD='mongodb://dba:secret@172.24.0.2:27017,172.24.0.3:27017,172.24.0.4:27017/?replicaSet=rsCold&authSource=admin'
+HOT=${HOT:-'mongodb://dba:secret@172.24.0.5:27017,172.24.0.6:27017,172.24.0.7:27017/?replicaSet=rsHot&authSource=admin'}
+COLD=${COLD:-'mongodb://dba:secret@172.24.0.2:27017,172.24.0.3:27017,172.24.0.4:27017/?replicaSet=rsCold&authSource=admin'}
 ROUTER='mongodb://dba:secret@127.0.0.1:27620/?authSource=admin'
 DUMP=/root/redump
 PASS=0; FAIL=0; declare -a FAILED
@@ -57,7 +57,9 @@ stopAll; sleep 1
 for T in H C; do
   $T "db.getSiblingDB('$DB').dropDatabase(); db.getSiblingDB('_thermocline_restore').dropDatabase()" >/dev/null
 done
-N "mkdir -p /root/relog && rm -rf $DUMP"
+# Logs too: every check below greps them, and an earlier run's lines would
+# answer for this one.
+N "mkdir -p /root/relog && rm -f /root/relog/*.log && rm -rf $DUMP"
 # The feeder first, always: a change stream starts at now, so one started after
 # the seed never carries it and the archive is not the complete copy the whole
 # procedure rests on.
@@ -113,6 +115,27 @@ chk "and the archive deliberately does not"      "false" \
     "$(C "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'code_1'))")"
 chk "and the router said so when it was built"   "true" \
     "$(N "grep -c 'the archive does not have one over the same fields' /root/relog/router.log" | tr -d '\n' | awk '{print ($1+0>0)?"true":"false"}')"
+# What the archive keeps instead: the definition, in the bookkeeping database,
+# which is on the tier that survives. Small where the index is not.
+chk "the archive's bookkeeping records its definition" "true" \
+    "$(C "print(db.getSiblingDB('_thermocline_restore').indexdefs.countDocuments({ns:'$DB.tickets', name:'code_1', 'spec.unique':true}) === 1)")"
+# And forgets one the application drops, through the router. Only through the
+# router: an index gone from a listing looks the same whether it was dropped or
+# the tier lost its data, and only the second may be put back.
+R "db.getSiblingDB('$DB').tickets.createIndex({seat:1}); print('ok')" >/dev/null
+chk "an index created through the router is recorded" "1" \
+    "$(C "print(db.getSiblingDB('_thermocline_restore').indexdefs.countDocuments({ns:'$DB.tickets', name:'seat_1'}))")"
+R "db.getSiblingDB('$DB').tickets.dropIndex('seat_1'); print('ok')" >/dev/null
+chk "and forgotten when it is dropped through it"  "0" \
+    "$(C "print(db.getSiblingDB('_thermocline_restore').indexdefs.countDocuments({ns:'$DB.tickets', name:'seat_1'}))")"
+# One created straight on the fast tier reaches the record too, through the
+# fast tier's change stream (6.0 and up) or the next router start.
+H "db.getSiblingDB('$DB').tickets.createIndex({seat:-1},{name:'seat_desc'}); print('ok')" >/dev/null
+for _ in $(seq 1 10); do
+  OOB=$(C "print(db.getSiblingDB('_thermocline_restore').indexdefs.countDocuments({ns:'$DB.tickets', name:'seat_desc'}))")
+  [ "$OOB" = 1 ] && break; sleep 1
+done
+chk "an index created straight on the fast tier is recorded" "1" "$OOB"
 N "cline keys --rebuild --config $CFG" >/dev/null 2>&1
 N "cline warmer --config $CFG" >/dev/null 2>&1
 N "store -uri '$ROUTER' -db $DB -rounds $ROUNDS -conc 4 -skip-seed" >/dev/null 2>&1
@@ -226,26 +249,28 @@ chk "the tickets came back"                      "$TICKETS" \
     "$(R "print(db.getSiblingDB('$DB').tickets.countDocuments({}))")"
 # The registry constrains the fast tier, so a duplicate has to be refused after
 # the restore exactly as it was before it.
-# The unique index did not come back and it was never going to: nothing copies
-# an index to the archive on purpose, because an index describes the whole
-# collection and carrying every one of them gives back most of what tiering
-# buys. A unique index is not a plain index, though, and this is what that
-# costs: the constraint the application declared is now on neither tier, so a
-# value an archived document already holds is accepted.
-chk "the unique index did not come back either"  "false" \
-    "$(H "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'code_1'))")"
+# The unique index came back. Nothing builds it on the archive, which is still
+# the design; the archive's bookkeeping recorded its definition and the router
+# built it on the fast tier before opening the listener. Before this, the
+# constraint was on neither tier and the same insert was accepted.
+chk "the unique index came back"                  "true" \
+    "$(H "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'code_1' && i.unique === true))")"
+chk "and the one created straight on the fast tier" "true" \
+    "$(H "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'seat_desc'))")"
+chk "and not the one dropped through the router" "false" \
+    "$(H "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'seat_1'))")"
+chk "and the archive still has none of them"     "false" \
+    "$(C "print(db.getSiblingDB('$DB').tickets.getIndexes().some(i => i.name === 'code_1' || i.name === 'seat_desc'))")"
+chk "the router said what it put back"            "true" \
+    "$(N "grep -q 'put back the indexes the application declared' /root/relog/router2.log && echo true || echo false" | tr -d '\n')"
+# T7 is archived, so the fast tier's own index cannot see it. The restored
+# registry is what refuses it, and it only can because an index declares the
+# constraint again.
 DUP=$(R "try { db.getSiblingDB('$DB').tickets.insertOne({code:'T7', seat:-1}); print('accepted') }
   catch (e) { print('refused') }")
-chk "so a duplicate key is accepted"             "accepted" "$DUP"
-# And the part that was missing. The registry's rows are the only thing left
-# that remembers the constraint, and until this check nothing read them for it:
-# the comparison that notices an index going away is between one listing and the
-# one before it, so a router that never saw the index cannot miss it, and a
-# router started after a rebuild never saw it.
-chk "but the router says the claims are stranded" "true" \
-    "$(N "grep -c 'claims for a unique index no tier has' /root/relog/router2.log" | tr -d '\n' | awk '{print ($1+0>0)?"true":"false"}')"
-chk "and names the index"                        "true" \
-    "$(N "grep -q 'code_1' /root/relog/router2.log && echo true || echo false" | tr -d '\n')"
+chk "so a duplicate of an archived key is refused" "refused" "$DUP"
+chk "and no claim is stranded"                    "0" \
+    "$(N "grep -c 'claims for a unique index no tier has' /root/relog/router2.log" | tr -d '\n')"
 # The catalogue, and the half this rehearsal was written to find. Everything
 # above came back from the archive or from a dump the document's list names.
 # Nothing in that list ever held customers, products or the shop's own marker,

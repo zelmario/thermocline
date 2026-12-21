@@ -357,6 +357,15 @@ func (r *Router) noteFastTierIndexDDL(ns, op string) {
 	// lose.
 	r.goSafely("re-reading the unique indexes after a change on the fast tier", func() {
 		r.refreshIndexes(context.Background(), ns)
+		// A create or change made straight on the fast tier is recorded like
+		// one made through this router. A drop is not: this stream cannot tell
+		// an application's dropIndexes from a tier losing its data. See
+		// indexdefs.go.
+		if op == "createIndexes" {
+			rc, cancel := context.WithTimeout(context.Background(), indexDefsBudget)
+			defer cancel()
+			r.recordIndexDefs(rc, ns, false)
+		}
 	})
 	r.forgetHint(ns)
 	r.log.Debug("the indexes changed on the fast tier, re-reading them on the next write",

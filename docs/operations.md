@@ -122,22 +122,18 @@ What to take, and where each piece lives:
   name them at every start, as "the archive holds collections the fast tier does
   not" in the other direction and as collections "nothing tiers" in this one.
 
-- **The fast tier's index definitions.** Not the indexes themselves, the
-  statements that create them: `db.coll.getIndexes()` per tiered collection, or
-  the output of `cline indexes`. Nothing copies an index to the archive on
-  purpose, because an index describes the whole collection and carrying every
-  one of them on the archive gives back most of what tiering buys. The
-  consequence is only visible on the way back: a fast tier rebuilt from the
-  archive comes back with the collections, their options and their documents,
-  and none of the indexes the application declared.
+- **The fast tier's index definitions, as a second copy.** A proxy records
+  them in the archive's bookkeeping database (`indexdefs`), so a backup of that
+  database carries them, and a proxy starting on a rebuilt fast tier builds
+  them before it opens the listener. `cline indexes --commands` is worth
+  keeping beside the dumps anyway: an index dropped on the fast tier's own
+  mongod rather than through a proxy stays recorded, and comes back.
 
-  For a plain index that is a slow query. **For a unique index it is a lost
-  constraint**, because uniqueness across the tiers is enforced from the fast
-  tier's own listing, and an index no tier declares is not enforced by anything.
-  Measured: with the key registry restored and 200 rows in it, an insert
-  duplicating a value an archived document held was accepted. A proxy says so
-  now, at every start, as "the key registry holds claims for a unique index no
-  tier has", which is the one trace left that the constraint existed.
+  For a plain index a missing one is a slow query. **For a unique index it is a
+  lost constraint**, because uniqueness across the tiers is enforced from the
+  fast tier's own listing. A proxy that finds registry claims for a unique index
+  no tier has says so at every start, as "the key registry holds claims for a
+  unique index no tier has".
 
 - **The fast tier's documents, optionally.** The ones the feeder mirrored are a
   subset of the archive, so warming refills them. What it cannot refill is the
@@ -145,7 +141,8 @@ What to take, and where each piece lives:
 
 Everything else on the fast tier is rebuilt rather than restored, and it is
 worth knowing which is which before an outage rather than during one. Collection
-options and indexes come back from the archive when a proxy starts, the unique
+options and indexes come back from the archive when a proxy starts, and so do the
+indexes the application declared, from the bookkeeping record, the unique
 key registry from `cline keys --rebuild`, views from the archive if a proxy
 mirrored them there, and the documents from warming. Accounts are the one thing
 on that tier that nothing rebuilds.

@@ -828,6 +828,10 @@ func (r *Router) Listen(ctx context.Context) error {
 		// One more listing of each side per namespace, for the indexes the
 		// reads that fall through need.
 		r.warnAboutIndexesTheArchiveLacks(ctx)
+		// And the definitions of every tiered collection's indexes, kept on the
+		// archive so a rebuilt fast tier gets them back. Here for the same
+		// per-namespace cost, and after the listener for the same reason.
+		r.recordAllIndexDefs(ctx)
 	})
 	// The advisor publishes one last report as it stops, and that write has to
 	// finish before this function returns or the process exits out from under
@@ -2213,6 +2217,12 @@ func (c *conn) handle(ctx context.Context, msg *wire.Message) error {
 						"action", "run cline keys --rebuild, or restart the routers to have it "+
 							"enforced everywhere at once")
 				}
+			}
+			// The definitions a rebuilt fast tier gets back. Only for what the
+			// fast tier applied, because a refused dropIndexes removing a row
+			// would lose an index on the next rebuild. See indexdefs.go.
+			if applied && c.r.cfg.Manages(db+"."+coll) {
+				c.r.noteIndexDefs(ctx, db+"."+coll, name)
 			}
 			// drop and create are the two that change which collection lives
 			// under a name, and either half can arrive here without the other:

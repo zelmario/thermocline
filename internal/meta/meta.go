@@ -207,6 +207,12 @@ const (
 	// see.
 	DaemonStats = "daemonstats"
 
+	// IndexDefs records the indexes the application declared on the fast tier,
+	// one row per index, so a fast tier rebuilt from the archive gets them back.
+	// The definitions, not the indexes: nothing builds these on the archive.
+	// See router/indexdefs.go.
+	IndexDefs = "indexdefs"
+
 	// CacheAdvice is where the router publishes what it has learned about which
 	// queries would be worth caching. It lives on the cold tier like every
 	// other piece of bookkeeping, so `cline cache` can read it without needing

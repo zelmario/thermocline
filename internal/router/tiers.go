@@ -1994,6 +1994,10 @@ func (r *Router) ensureIndexesBounded(ctx context.Context, ns string) {
 	r.goSafely("building the archive's indexes on the fast tier at startup", func() {
 		defer close(done)
 		r.indexer.Ensure(bctx, ns)
+		// And the indexes the application declared, which the archive does
+		// not carry. After the archive's own, because those decide whether
+		// the fast tier looks rebuilt. See indexdefs.go.
+		r.restoreIndexDefs(bctx, ns)
 	})
 	select {
 	case <-done:

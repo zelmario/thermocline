@@ -147,28 +147,36 @@ Part of [Thermocline](../README.md).
   any tiered collection written by upserts or by inserts without an `_id`; the
   proxy says so when the index is created, naming the measurement.
 
-- **A fast tier rebuilt from the archive comes back without the indexes the
-  application declared, and for a unique index that is a constraint nobody is
-  enforcing.** Nothing copies an index to the archive, on purpose: an index
-  describes the whole collection and carrying every one of them there gives back
-  most of what tiering buys. So the archive can rebuild a collection, its
-  options and its documents, and not its indexes. Uniqueness across the tiers is
-  enforced from the fast tier's own index listing, so once the listing is gone
-  the constraint is enforced by neither tier.
+- **An index dropped straight on the fast tier comes back after a rebuild.** A
+  fast tier rebuilt from the archive gets the indexes the application declared
+  back from a record in the archive's bookkeeping database: one row per index,
+  the definition only, written whenever an index is created or changed and at
+  every proxy start. Nothing builds those indexes on the archive, which is still
+  the design. A row is removed only by a `dropIndexes` or a `drop` that came
+  through a proxy, because from a listing or a change stream an index the
+  application dropped and an index a lost tier took with it look the same. So
+  an index dropped on the fast tier's own mongod stays recorded, and a proxy
+  starting on a fast tier that holds none of a collection's recorded indexes
+  builds it again and says so. Drop indexes through the proxy.
 
-  Measured by `test/testrestore.sh`: a unique index created through the proxy,
-  200 keys claimed in the registry, the fast tier lost and rebuilt the way
-  `docs/operations.md` prescribes, and the registry restored from its own dump.
-  An insert duplicating a value an archived document held was then accepted, and
-  the archive ended with two documents carrying one key.
+  Each row also names the archive's collection by its UUID, and only rows for
+  the collection the archive holds now are put back. A collection dropped and
+  created again on both tiers is a new one, and its predecessor's rows are
+  forgotten at the next start. Measured in `test/testindexes.sh` before that
+  rule: a collection recreated on both tiers got back a unique index an earlier
+  one had, and an insert it should have accepted was refused.
 
-  Two things narrow it. A proxy says "the key registry holds claims for a
-  unique index no tier has" at every start and in `cline preflight`, naming the
-  index, because those rows are the only thing that remembers the constraint.
-  And the backup list in `docs/operations.md` now names the index definitions as
-  something to take, which is what makes the recreation a step rather than an
-  archaeology exercise. Recreating the index through the proxy walks both tiers
-  and reports the duplicates that got in.
+  A proxy puts the indexes back only when the fast tier holds none of them.
+  One that holds some and lacks others is reported at start, as "the fast tier
+  lacks indexes the application declared", and left alone.
+
+  Measured by `test/testrestore.sh`: the fast tier lost and rebuilt the way
+  `docs/operations.md` prescribes, and a unique index, an index created straight
+  on the fast tier, and five more on the shop's other collections came back
+  before the listener opened. An insert duplicating a value an archived document holds
+  was refused. Before this it was accepted, and the archive ended with two
+  documents carrying one key. A unique index also needs its key registry back,
+  from the dump or from `cline keys --rebuild`.
 
 - **`dropIndexes` on a tiered collection is refused when it asks for no
   acknowledgement**, and performed normally otherwise. The archive's copy of the
