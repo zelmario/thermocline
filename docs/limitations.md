@@ -24,17 +24,19 @@ Part of [Thermocline](../README.md).
   is what mongod would do with it; what is lost is only the check against a
   duplicate that lives in the archive alone. Measured with a 13MB value.
 
-- **In a batch of updates, a key the archive holds is reported before mongod's
-  own reason to refuse.** An update that could never apply, `$[]` on a path the
-  document does not have or `$inc` on a string, is refused by mongod for that
-  reason before any index is consulted. Since 2026-10-07 a single update
-  statement gets mongod's answer: before saying E11000 the proxy has the fast
-  tier run it in a transaction that is thrown away, and forwards it if mongod
-  refuses it on its own. An update command with several statements, a
-  `bulkWrite`, and an update inside a transaction still get E11000 first for
-  that statement. The other statements of a batch are applied, as mongod
-  applies them; the statement itself is not written either way, and the
-  difference is which error the client reads.
+- **An update inside a transaction, or in a `bulkWrite`, reports a key the
+  archive holds before mongod's own reason to refuse.** An update that could
+  never apply, `$[]` on a path the document does not have or `$inc` on a
+  string, is refused by mongod for that reason before any index is consulted.
+  Before saying E11000 the proxy has the fast tier run the statement in a
+  transaction that is thrown away, and forwards it if mongod refuses it on its
+  own, so mongod's error reaches the client at the statement's own index. A
+  single update statement has had this since 2026-10-07, and an update command
+  with several statements since 2026-12-20; an ordered batch is then forwarded
+  up to that statement and stops there, as mongod stops. A `bulkWrite` and an
+  update inside a transaction still get E11000 first for that statement. The
+  statement is not written either way, and the difference is which error the
+  client reads.
 
 - **An evictor killed without warning leaves its last steps announced until
   the next evictor starts.** A step announces its documents to the feeder and

@@ -630,13 +630,49 @@ func (c *conn) guardUpdateKeys(ctx context.Context, msg *wire.Message, db, name 
 		return out, true
 	}
 
-	// Several statements: the others are applied, the way mongod applies them,
-	// and the reply put back together with each refusal at its own index. Until
-	// 2026-10-25 nothing was forwarded and the reply said only the clashing
-	// statement had failed, so a client retrying that one lost the rest; then
-	// the whole command was refused. Ordered stops at the first clash, as mongod
-	// does; unordered applies everything else.
-	out, done := c.applyOthers(ctx, msg, cmd, ns, ordered, clashes, claimed)
+	// Several statements, and the same question asked of each clashing one:
+	// would mongod refuse it for its own reason first? A statement that would
+	// is not a clash. It is forwarded with the others and mongod answers it at
+	// its own index, as it would on one cluster. Until this, a batch answered
+	// E11000 where mongod says "The path 'tags' must exist", which the single
+	// statement path above stopped doing on 2026-10-07.
+	//
+	// Ordered batches need care: the loop above stopped at the first clash, so
+	// nothing after it was checked. When that clash turns out to fail on its
+	// own, the batch is forwarded up to and including it and no further, and
+	// mongod stops there with its own error. Forwarding the rest would write
+	// keys nobody asked the registry about.
+	limit := len(stmts)
+	var still []keyClash
+	for _, cl := range clashes {
+		if c.failsOnItsOwn(ctx, ns, coll, stmts[cl.doc]) {
+			c.log.Debug("a statement whose key is taken fails for another reason first, letting mongod say which",
+				"ns", ns, "index", cl.index, "statement", cl.doc)
+			if ordered {
+				limit = cl.doc + 1
+			}
+			continue
+		}
+		still = append(still, cl)
+	}
+	if ordered && len(still) > 0 {
+		limit = still[0].doc
+	}
+	if len(still) == 0 && limit == len(stmts) {
+		// Every clash fails on its own and nothing was left unchecked: the
+		// command goes through whole, as the one-statement path sends it.
+		c.pendingKeys = append(c.pendingKeys, claimed...)
+		return nil, false
+	}
+	clashes = still
+
+	// The others are applied, the way mongod applies them, and the reply put
+	// back together with each refusal at its own index. Until 2026-10-25
+	// nothing was forwarded and the reply said only the clashing statement had
+	// failed, so a client retrying that one lost the rest; then the whole
+	// command was refused. Ordered stops at the first clash, as mongod does;
+	// unordered applies everything else.
+	out, done := c.applyOthers(ctx, msg, cmd, ns, ordered, limit, clashes, claimed)
 	if !done {
 		c.r.releaseKeys(ctx, claimed)
 		c.r.Stats.Refused.Add(1)
@@ -656,16 +692,19 @@ func (c *conn) guardUpdateKeys(ctx context.Context, msg *wire.Message, db, name 
 // applyOthers forwards the statements of an update that do not clash and
 // answers with mongod's reply for them and a duplicate key error for each that
 // does, at the indexes the client sent. done false means nothing was forwarded.
+//
+// limit is how many of the client's statements may be forwarded at most: an
+// ordered batch stops at its first clash, or just after a statement mongod
+// will refuse on its own.
 func (c *conn) applyOthers(ctx context.Context, msg *wire.Message, cmd bson.Raw, ns string,
-	ordered bool, clashes []keyClash, claimed []string) (*wire.Message, bool) {
+	ordered bool, limit int, clashes []keyClash, claimed []string) (*wire.Message, bool) {
 	raw := msg.AllOf("updates")
 	refused := map[int]string{}
 	for _, cl := range clashes {
 		refused[cl.doc] = cl.index
 	}
-	limit := len(raw)
-	if ordered {
-		limit = clashes[0].doc
+	if limit > len(raw) {
+		limit = len(raw)
 	}
 	var keep []bson.Raw
 	var keepAt []int

@@ -478,6 +478,22 @@ chk "an upsert that cannot apply gets mongod's own error" "2" "$(R 'try{db.getSi
 # And the control, without which a guard switched off would pass the line above.
 chk "  while one that applies still takes the null key"   "11000" "$(R 'try{db.getSiblingDB(process.env.TC_DB).tknull.updateOne({_id:4},{$set:{other:4}},{upsert:true});print("ACCEPTED")}catch(e){print(e.code||e.message.substring(0,40))}')"
 chk "  and neither wrote anything"                         "0" "$(H 'print(db.getSiblingDB(process.env.TC_DB).tknull.countDocuments({_id:{$in:[3,4]}}))')"
+# The same in a batch. Each clashing statement is asked the same question, and
+# one mongod refuses on its own is forwarded for mongod to answer at its index.
+# Ordered: the first applies, the second is mongod's code 2 and the batch stops
+# there, so the third, which would take the archived null key, is never run.
+# It used to be "1 1:11000". Unordered: the third gets 11000 from the registry.
+UPB='const r=db.getSiblingDB(process.env.TC_DB).runCommand({update:"tknull", ordered:@O@, updates:[
+    {q:{_id:@A@}, u:{$set:{email:"e@A@"}}, upsert:true},
+    {q:{_id:@B@, grp:"a"}, u:{$set:{"tags.$[]":1}}, upsert:true},
+    {q:{_id:@C@}, u:{$set:{other:1}}, upsert:true}]});
+  print(r.n+" "+(r.writeErrors||[]).map(e=>e.index+":"+e.code).join(","))'
+ORDB=${UPB//@O@/true}; ORDB=${ORDB//@A@/5}; ORDB=${ORDB//@B@/6}; ORDB=${ORDB//@C@/7}
+chk "ordered batch: mongod's own error, and it stops there" "1 1:2" "$(R "$ORDB")"
+UNOB=${UPB//@O@/false}; UNOB=${UNOB//@A@/8}; UNOB=${UNOB//@B@/9}; UNOB=${UNOB//@C@/10}
+chk "unordered batch: mongod's error, then the clash"      "1 1:2,2:11000" "$(R "$UNOB")"
+chk "  and only the statements that apply wrote"           "5,8" \
+    "$(H 'print(db.getSiblingDB(process.env.TC_DB).tknull.find({_id:{$in:[5,6,7,8,9,10]}}).sort({_id:1}).toArray().map(d=>d._id).join(","))')"
 
 echo "== a unique index created after the documents were evicted =="
 fresh tklate
