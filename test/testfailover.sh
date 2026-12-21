@@ -295,11 +295,17 @@ startRouter $BASE
 # which is the router's case, and the drivers' 30 to a replica set string, which
 # is the direct case. An application has the 30 either way; at 2 the write fails
 # through the router and would through any one member alone.
-docker exec $NODE rm -f /root/fo_go
+# The signal is this run's own file, and the client stops waiting for it after
+# five minutes. A run cut short before the signal left its client polling for
+# /root/fo_go, and 35 hours later the next run's signal set both writing: the
+# fast tier's oplog had 201 and 202 a millisecond apart under two sessions.
+FOGO=/root/fo_go.$$
+docker exec $NODE sh -c 'rm -f /root/fo_go /root/fo_go.*'
 ( docker exec $NODE mongosh "mongodb://dba:secret@127.0.0.1:27100/?authSource=admin&retryWrites=true&serverSelectionTimeoutMS=30000" --quiet --eval "
     const fs = require('fs');
     db.getSiblingDB('shop').$NS.findOne({_id:1});
-    while (!fs.existsSync('/root/fo_go')) sleep(50);
+    const until = Date.now() + 300000;
+    while (!fs.existsSync('$FOGO')) { if (Date.now() > until) quit(1); sleep(50); }
     try { const r = db.getSiblingDB('shop').$NS.updateOne({_id:1},{\$inc:{v:1}}); print('matched='+r.matchedCount) }
     catch (e) { print(e.name + ': ' + e.message) }" 2>&1 | tail -1 > /tmp/fo_np.out ) &
 NPCLIENT=$!
@@ -330,7 +336,7 @@ case "$NOPRIM" in
     ( sleep $NOPRIMFOR; unfreezeAll ) &
     LIFTER=$!
     T0=$(date +%s%N)
-    docker exec $NODE touch /root/fo_go
+    docker exec $NODE touch $FOGO
     wait $NPCLIENT
     T1=$(date +%s%N)
     NPOUT=$(cat /tmp/fo_np.out)
@@ -346,7 +352,7 @@ case "$NOPRIM" in
     ;;
   *)
     unfreezeAll
-    docker exec $NODE touch /root/fo_go
+    docker exec $NODE touch $FOGO
     wait $NPCLIENT
     waitForPrimary
     echo "      SKIP  the window never opened, primary is $NOPRIM (2 checks)"
