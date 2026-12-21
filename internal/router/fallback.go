@@ -11,6 +11,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 
 	"github.com/zelmario/thermocline/internal/config"
 	"github.com/zelmario/thermocline/internal/meta"
@@ -657,6 +658,9 @@ func readBatch(ctx context.Context, cur *mongo.Cursor, size int) (bson.A, bool, 
 // cursorReply builds the reply shape a driver expects from find, aggregate and
 // getMore.
 func cursorReply(requestID, responseTo int32, id int64, ns, field string, batch bson.A) (*wire.Message, error) {
+	if payload, ok := rawCursorReply(id, ns, field, batch); ok {
+		return wire.NewMsgRaw(requestID, responseTo, payload), nil
+	}
 	return wire.NewMsg(requestID, responseTo, bson.D{
 		{Key: "cursor", Value: bson.D{
 			{Key: "id", Value: id},
@@ -1554,4 +1558,42 @@ func (c *conn) archiveSlot(ctx context.Context, msg *wire.Message, budget time.D
 		return nil, out, true, err
 	}
 	return nil, nil, true, err
+}
+
+// rawCursorReply encodes cursorReply's document directly when every document
+// of the batch is already encoded, which is how the archive's cursors and the
+// router's own hold them. bson.Marshal walked the same bytes by reflection, and
+// on the Docker test server's store mix that was 3% of the router's CPU, nearly
+// all of it for getMores the router answers from its own cursors. ok false
+// means some element is not a bson.Raw, and the caller marshals as before.
+func rawCursorReply(id int64, ns, field string, batch bson.A) (bson.Raw, bool) {
+	size := 64 + len(ns) + len(field)
+	for _, v := range batch {
+		d, ok := v.(bson.Raw)
+		if !ok {
+			return nil, false
+		}
+		size += len(d) + 8
+	}
+	buf := make([]byte, 0, size)
+	top, buf := bsoncore.AppendDocumentStart(buf)
+	cur, buf := bsoncore.AppendDocumentElementStart(buf, "cursor")
+	buf = bsoncore.AppendInt64Element(buf, "id", id)
+	buf = bsoncore.AppendStringElement(buf, "ns", ns)
+	arr, buf := bsoncore.AppendArrayElementStart(buf, field)
+	for i, v := range batch {
+		buf = appendIndexedDocument(buf, i, v.(bson.Raw))
+	}
+	buf, err := bsoncore.AppendArrayEnd(buf, arr)
+	if err != nil {
+		return nil, false
+	}
+	if buf, err = bsoncore.AppendDocumentEnd(buf, cur); err != nil {
+		return nil, false
+	}
+	buf = bsoncore.AppendDoubleElement(buf, "ok", 1.0)
+	if buf, err = bsoncore.AppendDocumentEnd(buf, top); err != nil {
+		return nil, false
+	}
+	return buf, true
 }

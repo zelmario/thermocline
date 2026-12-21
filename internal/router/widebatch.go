@@ -2,8 +2,10 @@ package router
 
 import (
 	"context"
+	"strconv"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 
 	"github.com/zelmario/thermocline/internal/wire"
 )
@@ -112,10 +114,6 @@ func (c *conn) narrowBatch(out *wire.Message) *wire.Message {
 	for _, d := range batch[n:] {
 		rest = append(rest, d)
 	}
-	first := make(bson.A, 0, n)
-	for _, d := range batch[:n] {
-		first = append(first, d)
-	}
 	ns := w.ns
 	if s, ok := cur.Lookup("ns").StringValueOK(); ok {
 		ns = s
@@ -123,27 +121,61 @@ func (c *conn) narrowBatch(out *wire.Message) *wire.Message {
 	id := c.r.cursors.add(&archiveCursor{ns: ns, owner: c.owner(w.cmd), rest: rest})
 	// The reply keeps everything else the fast tier said, its operationTime
 	// and $clusterTime above all, which a causally consistent session reads.
-	elems, err := rdoc.Elements()
-	if err != nil {
-		return out
-	}
-	doc := make(bson.D, 0, len(elems))
-	for _, e := range elems {
-		if e.Key() == "cursor" {
-			doc = append(doc, bson.E{Key: "cursor", Value: bson.D{
-				{Key: "firstBatch", Value: first},
-				{Key: "id", Value: id},
-				{Key: "ns", Value: ns},
-			}})
-			continue
-		}
-		doc = append(doc, bson.E{Key: e.Key(), Value: e.Value()})
-	}
-	narrowed, err := wire.NewMsg(out.Header.RequestID, out.Header.ResponseTo, doc)
+	payload, err := narrowedReply(rdoc, batch[:n], id, ns)
 	if err != nil {
 		c.r.cursors.drop(context.Background(), id)
 		return out
 	}
+	narrowed := wire.NewMsgRaw(out.Header.RequestID, out.Header.ResponseTo, payload)
 	c.r.Stats.NarrowedBatches.Add(1)
 	return narrowed
+}
+
+// narrowedReply is the fast tier's reply with its cursor's first batch cut to
+// first and the cursor named id, every other element copied as it came.
+//
+// Encoded directly rather than through bson.Marshal of a bson.D, which
+// reflected over every element and every document of the batch: measured on
+// the shop mix, NewMsg was 5% of the proxy's CPU, a fifth of it here.
+func narrowedReply(rdoc bson.Raw, first []bson.Raw, id int64, ns string) (bson.Raw, error) {
+	size := len(rdoc) + len(ns) + 64
+	for _, d := range first {
+		size += len(d) + 8
+	}
+	elems, err := rdoc.Elements()
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, size)
+	top, buf := bsoncore.AppendDocumentStart(buf)
+	for _, e := range elems {
+		if e.Key() != "cursor" {
+			buf = append(buf, e...)
+			continue
+		}
+		cur, b := bsoncore.AppendDocumentElementStart(buf, "cursor")
+		arr, b := bsoncore.AppendArrayElementStart(b, "firstBatch")
+		for i, d := range first {
+			b = appendIndexedDocument(b, i, d)
+		}
+		if b, err = bsoncore.AppendArrayEnd(b, arr); err != nil {
+			return nil, err
+		}
+		b = bsoncore.AppendInt64Element(b, "id", id)
+		b = bsoncore.AppendStringElement(b, "ns", ns)
+		if buf, err = bsoncore.AppendDocumentEnd(b, cur); err != nil {
+			return nil, err
+		}
+	}
+	return bsoncore.AppendDocumentEnd(buf, top)
+}
+
+// appendIndexedDocument appends d as element i of an array: the type byte, the
+// index as a decimal key, and the document as it is, with no string made for
+// the key.
+func appendIndexedDocument(dst []byte, i int, d []byte) []byte {
+	dst = append(dst, byte(bsoncore.TypeEmbeddedDocument))
+	dst = strconv.AppendInt(dst, int64(i), 10)
+	dst = append(dst, 0)
+	return append(dst, d...)
 }
