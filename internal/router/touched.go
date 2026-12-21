@@ -385,6 +385,20 @@ func (t *touchTracker) covered(from bson.Timestamp) (rest bson.Timestamp, ok boo
 	return rest, true
 }
 
+// behind reports whether the tracker holds the window starting at from except
+// that its stream has not read as far as from yet: the one case a few
+// milliseconds of waiting can turn into an answer from memory. A window that
+// starts before what it holds stays unanswerable however long it waits.
+func (t *touchTracker) behind(from bson.Timestamp) bool {
+	if t == nil {
+		return false
+	}
+	f := checkpoint.PackTS(from)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.start != 0 && f >= t.start && f >= t.horizon && t.applied <= f
+}
+
 // prevTS is the timestamp just before ts.
 func prevTS(ts bson.Timestamp) bson.Timestamp {
 	if ts.I > 0 {

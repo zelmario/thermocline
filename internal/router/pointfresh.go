@@ -303,6 +303,11 @@ func (r *Router) noDeletePendingIn(ctx context.Context, ns string, id bson.RawVa
 		// Mirrored past every write this router has seen already.
 		return true
 	}
+	if r.touches.behind(from) {
+		// Not even at the window's start yet: the same short wait as below,
+		// or the whole window is read from the oplog.
+		r.touches.reach(ctx, checkpoint.PackTS(until), touchReachWait)
+	}
 	if touched, rest, known := r.touches.ask(ns, from, until, []bson.RawValue{id}, true); known {
 		if touched || checkpoint.PackTS(rest) >= checkpoint.PackTS(until) {
 			r.Stats.OplogChecksInMemory.Add(1)

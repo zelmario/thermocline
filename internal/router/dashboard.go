@@ -201,6 +201,7 @@ func (r *Router) SnapshotAll() Snapshot {
 			"oplog_checks_queried":        r.Stats.OplogChecksQueried.Load(),
 			"oplog_checks_tail":           r.Stats.OplogChecksTail.Load(),
 			"oplog_checks_waited":         r.Stats.OplogChecksWaited.Load(),
+			"tail_checks_spared":          r.Stats.TailChecksSpared.Load(),
 			"archive_reads_queued":        r.Stats.ArchiveReadsQueued.Load(),
 			"privileges_remembered":       r.Stats.PrivilegesRemembered.Load(),
 			"archive_secondary_reads":     r.Stats.ArchiveSecondaryReads.Load(),

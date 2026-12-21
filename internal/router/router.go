@@ -352,6 +352,10 @@ type Stats struct {
 	// OplogChecksWaited counts the checks answered from memory after waiting
 	// for the tracker to reach the window's end. See touchReachWait.
 	OplogChecksWaited atomic.Int64
+	// TailChecksSpared counts the tail reads a merged read started and did
+	// not send, because the stream reached the window's end within
+	// touchReachWait.
+	TailChecksSpared atomic.Int64
 	// ArchiveReadsQueued counts application reads that waited for a slot
 	// under router.archive_read_concurrency, and ArchiveReadQueueNanos the
 	// time they waited in all. See acquireArchiveRead.

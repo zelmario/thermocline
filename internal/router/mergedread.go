@@ -758,11 +758,37 @@ type tailCheck struct {
 // tail in two checks of three, a round trip after an archive read of 1.1ms.
 func (r *Router) startTailCheck(ctx context.Context, ns string, from, until bson.Timestamp) *tailCheck {
 	rest, ok := r.touches.covered(from)
+	if !ok && r.touches.behind(from) {
+		// The stream has not reached the window's start yet, so there is no
+		// tail to read, only the whole window by _id once the archive has
+		// answered. Wait for the stream meanwhile instead: a tail that is not
+		// ok sends the caller to oplogTouched, which finds the memory there or
+		// asks the oplog as before.
+		tc := &tailCheck{done: make(chan tailTouch, 1)}
+		go func() {
+			if r.touches.reach(ctx, checkpoint.PackTS(until), touchReachWait) {
+				r.Stats.TailChecksSpared.Add(1)
+			}
+			tc.done <- tailTouch{}
+		}()
+		return tc
+	}
 	if !ok || checkpoint.PackTS(rest) >= checkpoint.PackTS(until) {
 		return nil
 	}
 	tc := &tailCheck{rest: rest, done: make(chan tailTouch, 1)}
-	go func() { tc.done <- r.tailTouched(ctx, ns, rest, until) }()
+	go func() {
+		// The stream is usually a few milliseconds short of until, and it
+		// gets there while the archive is still being read. Waited for first,
+		// as a point read's check does, the oplog is not read at all: a tail
+		// that is not ok sends the caller to the memory, which now reaches.
+		if r.touches.reach(ctx, checkpoint.PackTS(until), touchReachWait) {
+			r.Stats.TailChecksSpared.Add(1)
+			tc.done <- tailTouch{}
+			return
+		}
+		tc.done <- r.tailTouched(ctx, ns, rest, until)
+	}()
 	return tc
 }
 

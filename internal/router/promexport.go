@@ -94,6 +94,7 @@ func (r *Router) writeMetrics(ctx context.Context, b *strings.Builder) {
 	counter("oplog_checks_queried_total", "Oplog checks of merged and unwaited reads that read the fast tier's oplog.", snap.Counters["oplog_checks_queried"])
 	counter("oplog_checks_tail_total", "Oplog checks the tracker answered up to where its stream had got, leaving only the entries after that to read from the oplog.", snap.Counters["oplog_checks_tail"])
 	counter("oplog_checks_waited_total", "Oplog checks answered from the tracker's memory after waiting a few milliseconds for its stream to reach the window's end, rather than reading the rest from the fast tier's oplog.", snap.Counters["oplog_checks_waited"])
+	counter("tail_checks_spared_total", "Tail reads a merged read started beside its archive read and never sent, because the tracker's stream reached the window's end within a few milliseconds.", snap.Counters["tail_checks_spared"])
 	counter("archive_reads_queued_total", "Application reads that waited for a slot under router.archive_read_concurrency before going to the archive.", snap.Counters["archive_reads_queued"])
 	counter("privileges_remembered_total", "Guarded writes judged on privileges the fast tier stated less than router.privileges_ttl before, without asking again.", snap.Counters["privileges_remembered"])
 	counter("archive_secondary_reads_total", "Point reads of the archive a secondary answered, under router.archive_reads_from: secondary.", snap.Counters["archive_secondary_reads"])

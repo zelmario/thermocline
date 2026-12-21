@@ -269,3 +269,32 @@ func TestSortsBefore(t *testing.T) {
 		t.Error("values of two brackets compared")
 	}
 }
+
+// A window that starts past where the stream has read waits for it too, and a
+// delete read while waiting still answers no.
+func TestNoDeletePendingWaitsWhenTheStreamIsBehindTheWindow(t *testing.T) {
+	tr := newTouchTracker()
+	tr.startAt(checkpoint.PackTS(bson.Timestamp{T: 100, I: 1}))
+	tr.advance(checkpoint.PackTS(bson.Timestamp{T: 102, I: 1}), true)
+	from, until := bson.Timestamp{T: 104, I: 1}, bson.Timestamp{T: 109, I: 1}
+	if !tr.behind(from) {
+		t.Fatal("a stream at 102 is not behind a window from 104")
+	}
+	if tr.behind(bson.Timestamp{T: 99, I: 1}) {
+		t.Fatal("a window before what the tracker holds read as one waiting can answer")
+	}
+	r := &Router{touches: tr}
+	_, raw, _ := bson.MarshalValue(int32(7))
+	id := bson.RawValue{Type: bson.TypeInt32, Value: raw}
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		tr.touch("delete", "shop", "orders", id, checkpoint.PackTS(bson.Timestamp{T: 108, I: 1}))
+		tr.advance(checkpoint.PackTS(bson.Timestamp{T: 110, I: 1}), true)
+	}()
+	if r.noDeletePendingIn(context.Background(), "shop.orders", id, from, until) {
+		t.Fatal("a delete inside the window, read while the check waited, was answered as nothing pending")
+	}
+	if r.Stats.OplogChecksQueried.Load() != 0 {
+		t.Fatal("the check went to the oplog instead of waiting for the stream")
+	}
+}
